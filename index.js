@@ -1078,4 +1078,616 @@ async function sendLog(text) {
 function extractRoleMessage(message, role) {
   const token = `<@&${role.id}>`;
   const index = message.content.indexOf(token);
-  return index === -1 ? "" : message.content.slice(index + token.length).trim
+  return index === -1 ? "" : message.content.slice(index + token.length).trim();
+}
+
+// Set PROFANITY_WORDS in Render to add or replace words, separated by commas.
+const DEFAULT_PROFANITY = [
+  "fuck", "fucking", "fucked", "motherfucker", "shit", "shitty", "bullshit",
+  "bitch", "bitches", "bastard", "asshole", "dick", "dickhead", "pussy",
+  "cunt", "whore", "slut", "damn", "hell", "crap",
+];
+const PROFANITY_WORDS = (process.env.PROFANITY_WORDS || DEFAULT_PROFANITY.join(","))
+  .split(",")
+  .map((word) => word.trim().toLowerCase())
+  .filter(Boolean);
+
+function containsProfanity(text) {
+  const normalized = text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  return PROFANITY_WORDS.some((word) => {
+    const pattern = word.split("").map((character) => `${character.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}+`).join("[^a-z0-9]*");
+    const regex = new RegExp(`(^|[^a-z0-9])${pattern}($|[^a-z0-9])`, "i");
+    return regex.test(normalized);
+  });
+}
+
+async function handleRobloxUsernameDM(message) {
+  if (message.guildId || message.author.bot) return false;
+  const request = pendingRobloxRequests.get(message.author.id);
+  if (!request) return false;
+
+  if (request.expiresAt <= Date.now()) {
+    pendingRobloxRequests.delete(message.author.id);
+    await message.reply("That Need Add request expired. Go back to the friendly and click **➕ Need Add** again.");
+    return true;
+  }
+
+  const username = message.content.trim();
+  if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) {
+    await message.reply("Send a Roblox username only. It must be 3 to 20 letters, numbers, or underscores.");
+    return true;
+  }
+
+  const state = activeFriendlies.get(request.channelId);
+  if (!state || state.messageId !== request.messageId) {
+    pendingRobloxRequests.delete(message.author.id);
+    await message.reply("That friendly is no longer active.");
+    return true;
+  }
+
+  await runFriendlyLocked(state.channelId, async () => {
+    let robloxUser;
+    try {
+      robloxUser = await verifyRobloxUsername(username);
+    } catch (error) {
+      console.error("Roblox username verification failed:", error);
+      await message.reply("I couldn't reach Roblox to verify that username. Try again in a moment.");
+      return;
+    }
+    if (!robloxUser) {
+      await message.reply("I couldn't find that Roblox username. Check the spelling and try again.");
+      return;
+    }
+
+    const guild = await client.guilds.fetch(request.guildId);
+    const member = await guild.members.fetch(message.author.id).catch(() => null);
+    if (!member) {
+      await message.reply("You need to be in the erts United Discord server to join this friendly.");
+      pendingRobloxRequests.delete(message.author.id);
+      return;
+    }
+
+    removePlayerFromState(state, message.author.id);
+    state.needsAdd.push({
+      userId: message.author.id,
+      discordName: member.displayName,
+      robloxUsername: robloxUser.name,
+      robloxUserId: robloxUser.id,
+    });
+    pendingRobloxRequests.delete(message.author.id);
+    await recordFriendlyParticipation(message.author, state);
+    await updateFriendlyPanel(state);
+    await message.reply(`✅ Verified Roblox account **${robloxUser.name}** and added you to the friendly's **Need Added** list. A hoster can assign you a position.`);
+  });
+  return true;
+}
+
+// ============================================================
+// MUSIC SYSTEM
+// ============================================================
+
+function getMusicData(guildId) {
+  if (!musicQueues.has(guildId)) {
+    const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Pause } });
+    const data = {
+      queue: [],
+      current: null,
+      loop: false,
+      skipCurrent: false,
+      player,
+      connection: null,
+      textChannel: null,
+    };
+
+    player.on(AudioPlayerStatus.Idle, async () => {
+      const current = musicQueues.get(guildId);
+      if (!current) return;
+      if (current.loop && current.current && !current.skipCurrent) {
+        try {
+          await playMusicTrack(guildId, current.current);
+        } catch (error) {
+          console.error("Music loop failed:", error);
+          current.current = null;
+          await playNextTrack(guildId);
+        }
+        return;
+      }
+      current.skipCurrent = false;
+      current.current = null;
+      await playNextTrack(guildId);
+    });
+
+    player.on("error", async (error) => {
+      console.error("Music player error:", error);
+      const current = musicQueues.get(guildId);
+      if (!current) return;
+      current.current = null;
+      await playNextTrack(guildId);
+    });
+
+    musicQueues.set(guildId, data);
+  }
+  return musicQueues.get(guildId);
+}
+
+async function connectToVoice(channel) {
+  if (!channel?.guild) throw new Error("Voice channel not found.");
+  if (![ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(channel.type)) {
+    throw new Error("That is not a voice channel.");
+  }
+
+  const existing = getVoiceConnection(channel.guild.id);
+  if (existing && existing.joinConfig.channelId !== channel.id) existing.destroy();
+
+  const connection = joinVoiceChannel({
+    channelId: channel.id,
+    guildId: channel.guild.id,
+    adapterCreator: channel.guild.voiceAdapterCreator,
+    selfDeaf: true,
+    selfMute: false,
+  });
+  await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
+  return connection;
+}
+
+async function getTrackFromQuery(query) {
+  const validation = play.yt_validate(query);
+  if (validation === "video") {
+    const info = await play.video_info(query);
+    return { title: info.video_details?.title || "Unknown title", url: info.video_details?.url || query };
+  }
+  const results = await play.search(query, { limit: 1 });
+  if (!results?.length || !results[0].url) throw new Error("No matching track found.");
+  return { title: results[0].title || "Unknown title", url: results[0].url };
+}
+
+async function playMusicTrack(guildId, track) {
+  const data = getMusicData(guildId);
+  if (!data.connection) throw new Error("Bot is not connected to voice.");
+  const stream = await play.stream(track.url, { quality: 2, discordPlayerCompatibility: true });
+  const resource = createAudioResource(stream.stream, { inputType: stream.type });
+  data.current = track;
+  data.player.play(resource);
+  data.connection.subscribe(data.player);
+}
+
+async function playNextTrack(guildId) {
+  const data = musicQueues.get(guildId);
+  if (!data) return;
+  const track = data.queue.shift();
+  if (!track) {
+    data.current = null;
+    return;
+  }
+  try {
+    await playMusicTrack(guildId, track);
+    if (data.textChannel) await data.textChannel.send(`▶️ Now playing: **${track.title}**`);
+  } catch (error) {
+    console.error("Music playback failed:", error);
+    data.current = null;
+    if (data.textChannel) await data.textChannel.send("⚠️ I couldn't stream that track. The source may be rate-limiting requests.").catch(() => {});
+    await playNextTrack(guildId);
+  }
+}
+
+// ============================================================
+// CHANNEL PURGE
+// ============================================================
+
+async function purgeChannelMessages(channelId) {
+  const channel = await client.channels.fetch(channelId).catch(() => null);
+  if (!channel?.isTextBased() || !channel.messages || typeof channel.bulkDelete !== "function") return;
+  const fourteenDays = 14 * DAY_MS;
+  let batches = 0;
+
+  while (batches < 50) {
+    batches++;
+    const messages = await channel.messages.fetch({ limit: 100 }).catch(() => null);
+    if (!messages?.size) break;
+    const recent = messages.filter((message) => message.deletable && Date.now() - message.createdTimestamp < fourteenDays);
+    const old = messages.filter((message) => message.deletable && Date.now() - message.createdTimestamp >= fourteenDays);
+    let deleted = false;
+
+    if (recent.size) {
+      try {
+        await channel.bulkDelete(recent, true);
+        deleted = true;
+      } catch (error) {
+        console.warn("Bulk delete failed, falling back to individual deletes:", error.message);
+        for (const message of recent.values()) {
+          await message.delete().then(() => { deleted = true; }).catch(() => {});
+          await delay(150);
+        }
+      }
+    }
+    for (const message of old.values()) {
+      await message.delete().then(() => { deleted = true; }).catch(() => {});
+      await delay(200);
+    }
+    if (!deleted || messages.size < 100) break;
+  }
+}
+
+// ============================================================
+// PREFIX COMMANDS + DM HANDLING + PROFANITY FILTER
+// ============================================================
+
+client.on("messageCreate", async (message) => {
+  try {
+    if (message.author.bot) return;
+
+    if (!message.guildId) {
+      await handleRobloxUsernameDM(message);
+      return;
+    }
+
+    if (!isTargetGuildMessage(message)) return;
+
+    if (containsProfanity(message.content)) {
+      await safeDeleteMessage(message);
+      const warning = await message.channel.send({
+        content: `<@${message.author.id}> please keep the chat respectful. Swearing is not allowed here.`,
+        allowedMentions: { users: [message.author.id] },
+      }).catch(() => null);
+      if (warning) setTimeout(() => warning.delete().catch(() => {}), 5_000).unref();
+      return;
+    }
+
+    if (!message.content.startsWith(PREFIX)) return;
+    const args = message.content.slice(PREFIX.length).trim().split(/\s+/).filter(Boolean);
+    const command = (args.shift() || "").toLowerCase();
+    if (!command) return;
+
+    // HELP
+    if (command === "help") {
+      await safeReply(message, [
+        "**erts United Bot Commands**",
+        "",
+        "**Friendlies**",
+        "`!hostfriendly` or `!host friendly` · Start a friendly panel",
+        "`!friendlylink <Roblox URL>` · DM the lineup and open the results panel",
+        "`!endfriendly` or `!end friendly` · End and clear the friendly channel",
+        "`!friendlycheck [@player]` · View friendly activity",
+        "`!friendlycheck all` · View recorded players (Hosters)",
+        "`!friendlycheck scan` · Run the 14-day reminder scan (Hosters)",
+        "`!friendlycheck test @player` · Send a test DM (Hosters)",
+        "`!result <opponent> <score> <win/draw/loss> [details]` · Post a quick result",
+        "",
+        "**Server tools**",
+        "`!dmrole @role <message>` · DM members with a role",
+        "`!dmall <message>` · DM all server members",
+        "`!joinvc` · Join the configured voice channel",
+        "",
+        "**Music**",
+        "`!play <song or YouTube URL>`, `!skip`, `!stop`, `!loop`, `!queue`",
+        "",
+        "The profanity filter is active. Friendly Hosters can manage the interactive panels.",
+      ].join("\n"));
+      return;
+    }
+
+    // HOST FRIENDLY
+    if (command === "hostfriendly" || (command === "host" && args[0]?.toLowerCase() === "friendly")) {
+      if (!isFriendlyHosterMessage(message)) {
+        await safeReply(message, "❌ You need the Friendly Hoster role.");
+        return;
+      }
+      if (!message.channel.isTextBased()) return;
+
+      const existing = activeFriendlies.get(message.channel.id);
+      if (existing) {
+        await safeReply(message, "There is already an active friendly in this channel. Use the panel's End Friendly button or `!endfriendly` first.");
+        return;
+      }
+
+      const state = await sendFriendlyInitialMessage(message.channel, message.author.id);
+      activeFriendlies.set(message.channel.id, state);
+      await saveFriendlySessions();
+      await safeDeleteMessage(message);
+      await sendLog(`⚽ Friendly started by ${message.author.tag} in <#${message.channel.id}> using the 3-2-1 formation.`);
+      notifyGuildOfFriendly(state).catch((error) => console.error("Friendly DM broadcast failed:", error));
+      return;
+    }
+
+    // FRIENDLY CHECK
+    if (command === "friendlycheck") {
+      const subcommand = args[0]?.toLowerCase();
+      const mentioned = message.mentions.members.first();
+
+      if (subcommand === "scan") {
+        if (!isFriendlyHosterMessage(message)) return safeReply(message, "❌ Only Friendly Hosters can run an inactivity scan.");
+        await safeReply(message, "⏳ Running the 14-day friendly inactivity scan...");
+        const result = await checkFriendlyInactivity();
+        if (!result) return safeReply(message, "❌ Scan failed. Check the Render logs and confirm Server Members Intent is enabled.");
+        await safeReply(message, `✅ **Scan complete**\nMembers checked: **${result.checked}**\nReminders sent: **${result.reminded}**\nDMs failed or closed: **${result.failed}**`);
+        return;
+      }
+
+      if (subcommand === "test") {
+        if (!isFriendlyHosterMessage(message)) return safeReply(message, "❌ Only Friendly Hosters can send a test reminder.");
+        if (!mentioned) return safeReply(message, "Usage: `!friendlycheck test @player`");
+        try {
+          await mentioned.send("🧪 **erts United Reminder Test**\n\nThis is a test DM. Your friendly activity record has not been changed.");
+          await safeReply(message, `✅ Test DM sent to **${mentioned.user.tag}**.`);
+        } catch {
+          await safeReply(message, "❌ Couldn't DM that player. Their DMs may be closed.");
+        }
+        return;
+      }
+
+      if (subcommand === "all") {
+        if (!isFriendlyHosterMessage(message)) return safeReply(message, "❌ Only Friendly Hosters can view the full activity list.");
+        const rows = Object.values(friendlyActivity)
+          .filter((record) => record?.userId)
+          .sort((a, b) => (a.lastFriendlyAt || 0) - (b.lastFriendlyAt || 0))
+          .slice(0, 25)
+          .map((record) => `• <@${record.userId}> · **${record.friendlyCount || 0}** friendly/friendlies · last: ${formatRelative(record.lastFriendlyAt)}`);
+        await safeReply(message, rows.length ? `**Friendly activity (first 25 records)**\n${rows.join("\n")}` : "No friendly activity has been recorded yet.");
+        return;
+      }
+
+      const targetId = mentioned?.id || (/^\d{17,20}$/.test(subcommand || "") ? subcommand : message.author.id);
+      const record = friendlyActivity[targetId];
+      const targetName = targetId === message.author.id ? message.author.username : (mentioned?.displayName || `<@${targetId}>`);
+      const days = getInactiveDays(targetId, mentioned?.joinedTimestamp || message.member?.joinedTimestamp);
+      await safeReply(message,
+        `📊 **Friendly record: ${targetName}**\n` +
+        `Friendlies recorded: **${record?.friendlyCount || 0}**\n` +
+        `Last friendly: **${formatRelative(record?.lastFriendlyAt)}**\n` +
+        `Days since recorded participation: **${days}**\n` +
+        `Requirement: claim or register at least one friendly every 14 days.`
+      );
+      return;
+    }
+
+    // SEND ROBLOX FRIENDLY LINK + ACTIVATE RESULTS TRACKER
+    if (command === "friendlylink") {
+      if (!isFriendlyHosterMessage(message)) return safeReply(message, "❌ You need the Friendly Hoster role.");
+      const state = activeFriendlies.get(message.channel.id);
+      if (!state) return safeReply(message, "❌ There is no active friendly panel in this channel.");
+      await sendFriendlyLink(message, state, args[0]);
+      return;
+    }
+
+    // END FRIENDLY
+    if (command === "endfriendly" || (command === "end" && args[0]?.toLowerCase() === "friendly")) {
+      if (!isFriendlyHosterMessage(message)) return safeReply(message, "❌ You need the Friendly Hoster role.");
+      const state = activeFriendlies.get(message.channel.id);
+      if (state) await endFriendlyState(state, false);
+      await safeDeleteMessage(message);
+      await purgeChannelMessages(message.channel.id);
+      return;
+    }
+
+    // DM ROLE
+    if (command === "dmrole") {
+      if (!isFriendlyHosterMessage(message)) return safeReply(message, "❌ You need the Friendly Hoster role.");
+      const role = message.mentions.roles.first();
+      if (!role) return safeReply(message, "Usage: `!dmrole @role your message here`");
+      const dmText = extractRoleMessage(message, role);
+      if (!dmText) return safeReply(message, "❌ Add a message after the role mention.");
+      const members = await message.guild.members.fetch();
+      let sent = 0;
+      let failed = 0;
+      for (const member of members.values()) {
+        if (member.user.bot || !member.roles.cache.has(role.id)) continue;
+        try { await member.send(dmText); sent++; } catch { failed++; }
+        await delay(350);
+      }
+      await safeReply(message, `✅ Sent to **${sent}** member(s). Failed: **${failed}**.`);
+      return;
+    }
+
+    // DM ALL
+    if (command === "dmall") {
+      if (!isFriendlyHosterMessage(message)) return safeReply(message, "❌ You need the Friendly Hoster role.");
+      const dmText = args.join(" ");
+      if (!dmText) return safeReply(message, "Usage: `!dmall your message here`");
+      const members = await message.guild.members.fetch();
+      let sent = 0;
+      let failed = 0;
+      for (const member of members.values()) {
+        if (member.user.bot) continue;
+        try { await member.send(dmText); sent++; } catch { failed++; }
+        await delay(350);
+      }
+      await safeReply(message, `✅ Sent to **${sent}** member(s). Failed: **${failed}**.`);
+      return;
+    }
+
+    // JOIN FIXED VC
+    if (command === "joinvc") {
+      try {
+        const channel = await client.channels.fetch(FIXED_VC_ID);
+        if (!channel) return safeReply(message, "❌ Fixed voice channel not found. Check FIXED_VC_ID.");
+        const connection = await connectToVoice(channel);
+        const data = getMusicData(message.guild.id);
+        data.connection = connection;
+        connection.subscribe(data.player);
+        await safeReply(message, `🔊 Joined **${channel.name}**.`);
+      } catch (error) {
+        console.error("Join VC failed:", error);
+        await safeReply(message, "❌ Couldn't join the fixed voice channel. Check Connect and Speak permissions.");
+      }
+      return;
+    }
+
+    // QUICK RESULT COMMAND (kept from the previous bot)
+    if (command === "result") {
+      if (!isFriendlyHosterMessage(message)) return safeReply(message, "❌ You need the Friendly Hoster role.");
+      const opponent = args[0];
+      const score = args[1];
+      const outcome = args[2]?.toUpperCase();
+      const details = args.slice(3).join(" ");
+      if (!opponent || !score || !["WIN", "DRAW", "LOSS"].includes(outcome)) {
+        return safeReply(message, "Usage: `!result <opponent> <score> <win/draw/loss> [details]`");
+      }
+      const channel = await client.channels.fetch(RESULTS_CHANNEL_ID).catch(() => null);
+      if (!channel?.isTextBased()) return safeReply(message, "❌ Results channel not found. Check RESULTS_CHANNEL_ID.");
+      const embed = new EmbedBuilder()
+        .setColor(outcome === "WIN" ? 0x2ecc71 : outcome === "LOSS" ? 0xe74c3c : 0xf1c40f)
+        .setTitle(outcome === "WIN" ? "🏆 MATCH WIN" : outcome === "LOSS" ? "❌ MATCH LOSS" : "🤝 MATCH DRAW")
+        .addFields({ name: "Opponent", value: opponent, inline: true }, { name: "Score", value: score, inline: true }, { name: "Result", value: outcome, inline: true })
+        .setTimestamp();
+      if (details) embed.addFields({ name: "Details", value: details.slice(0, 1024) });
+      await channel.send({ embeds: [embed] });
+      await safeReply(message, `✅ Result posted in <#${RESULTS_CHANNEL_ID}>.`);
+      return;
+    }
+
+    // MUSIC: PLAY
+    if (command === "play") {
+      const query = args.join(" ");
+      if (!query) return safeReply(message, "Usage: `!play <song or YouTube URL>`");
+      const voiceChannel = message.member?.voice?.channel;
+      if (!voiceChannel) return safeReply(message, "❌ Join a voice channel first.");
+      try {
+        const data = getMusicData(message.guild.id);
+        if (!data.connection || data.connection.state.status === VoiceConnectionStatus.Destroyed) {
+          data.connection = await connectToVoice(voiceChannel);
+          data.connection.subscribe(data.player);
+        } else if (data.connection.joinConfig.channelId !== voiceChannel.id) {
+          data.connection = await connectToVoice(voiceChannel);
+          data.connection.subscribe(data.player);
+        }
+        data.textChannel = message.channel;
+        const track = await getTrackFromQuery(query);
+        const wasPlaying = Boolean(data.current);
+        data.queue.push(track);
+        if (!wasPlaying) {
+          await playNextTrack(message.guild.id);
+          await safeReply(message, `▶️ Queued **${track.title}**.`);
+        } else {
+          await safeReply(message, `✅ Added **${track.title}** to the queue.`);
+        }
+      } catch (error) {
+        console.error("Play command failed:", error);
+        await safeReply(message, "❌ I couldn't play that track. The music source may be rate-limiting requests.");
+      }
+      return;
+    }
+
+    // MUSIC: SKIP
+    if (command === "skip") {
+      const data = musicQueues.get(message.guild.id);
+      if (!data?.current) return safeReply(message, "❌ Nothing is playing.");
+      data.skipCurrent = true;
+      data.player.stop();
+      await safeReply(message, "⏭️ Skipped.");
+      return;
+    }
+
+    // MUSIC: STOP
+    if (command === "stop") {
+      const data = musicQueues.get(message.guild.id);
+      if (!data) return safeReply(message, "❌ Nothing is playing.");
+      data.queue = [];
+      data.current = null;
+      data.loop = false;
+      data.skipCurrent = true;
+      data.player.stop();
+      await safeReply(message, "⏹️ Music stopped and queue cleared.");
+      return;
+    }
+
+    // MUSIC: LOOP
+    if (command === "loop") {
+      const data = getMusicData(message.guild.id);
+      data.loop = !data.loop;
+      await safeReply(message, data.loop ? "🔁 Loop is now **ON**." : "➡️ Loop is now **OFF**.");
+      return;
+    }
+
+    // MUSIC: QUEUE
+    if (command === "queue") {
+      const data = musicQueues.get(message.guild.id);
+      if (!data || (!data.current && !data.queue.length)) return safeReply(message, "📭 Queue is empty.");
+      let output = data.current ? `▶️ **Now playing:** ${data.current.title}\n\n` : "";
+      output += data.queue.length ? data.queue.map((track, index) => `**${index + 1}.** ${track.title}`).join("\n") : "No songs waiting.";
+      await safeReply(message, output.slice(0, 1900));
+      return;
+    }
+
+    // Unknown commands are ignored.
+  } catch (error) {
+    console.error("Command handler error:", error);
+    await safeReply(message, "❌ Something went wrong while running that command.");
+  }
+});
+
+// ============================================================
+// STARTUP
+// ============================================================
+
+client.once("ready", async () => {
+  console.log("========================================");
+  console.log(`Logged in as ${client.user.tag}`);
+  console.log(`Target server: ${GUILD_ID}`);
+  console.log(`Friendly Hoster role: ${FRIENDLY_HOSTER_ROLE_ID}`);
+  console.log(`Results channel: ${RESULTS_CHANNEL_ID}`);
+  console.log(`Fixed voice channel: ${FIXED_VC_ID}`);
+  console.log(`Prefix: ${PREFIX} | Slash commands: disabled`);
+  console.log("========================================");
+
+  await loadFriendlyActivity();
+  await loadFriendlySessions();
+
+  let guild = null;
+  try {
+    guild = await client.guilds.fetch(GUILD_ID);
+    console.log(`Connected to server: ${guild.name}`);
+  } catch (error) {
+    console.error("TARGET SERVER NOT ACCESSIBLE. Confirm GUILD_ID and that the bot is in the server:", error.message);
+  }
+
+  if (guild) {
+    try {
+      const botMember = await guild.members.fetch(client.user.id);
+      const hosterRole = guild.roles.cache.get(FRIENDLY_HOSTER_ROLE_ID);
+      console.log(`Bot member found. Top role: ${botMember.roles.highest?.name || "unknown"}`);
+      console.log(`${hosterRole ? "OK" : "MISSING"} Friendly Hoster role lookup.`);
+    } catch (error) {
+      console.error("Guild permission diagnostic failed:", error.message);
+    }
+
+    try {
+      const results = await client.channels.fetch(RESULTS_CHANNEL_ID);
+      console.log(`${results ? "OK" : "MISSING"} Results channel lookup.`);
+    } catch (error) {
+      console.error("Results channel lookup failed:", error.message);
+    }
+  }
+
+  // Attempt to auto-join the configured voice channel. This is optional; the bot
+  // still starts normally if the channel or voice permissions are unavailable.
+  try {
+    const fixedVoice = await client.channels.fetch(FIXED_VC_ID);
+    if (fixedVoice && [ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(fixedVoice.type)) {
+      const connection = await connectToVoice(fixedVoice);
+      const music = getMusicData(GUILD_ID);
+      music.connection = connection;
+      connection.subscribe(music.player);
+      console.log(`Auto-joined voice channel: ${fixedVoice.name}`);
+    } else {
+      console.log("Fixed voice channel not found or is not a voice channel. Skipping auto-join.");
+    }
+  } catch (error) {
+    console.warn("Fixed voice auto-join skipped:", error.message);
+  }
+
+  setTimeout(() => checkFriendlyInactivity().catch((error) => console.error("Initial inactivity scan failed:", error)), 30_000).unref();
+  setInterval(() => checkFriendlyInactivity().catch((error) => console.error("Daily inactivity scan failed:", error)), DAY_MS).unref();
+  console.log("ERTS UNITED BOT READY · Friendly panel and prefix commands are active.");
+});
+
+setInterval(() => cleanupPendingRobloxRequests(), 60_000).unref();
+
+client.on("error", (error) => console.error("Discord client error:", error));
+process.on("unhandledRejection", (error) => console.error("Unhandled rejection:", error));
+process.on("uncaughtException", (error) => console.error("Uncaught exception:", error));
+
+console.log("Starting erts United Bot...");
+client.login(TOKEN).catch((error) => {
+  console.error("Discord login failed:", error);
+  process.exit(1);
+});
