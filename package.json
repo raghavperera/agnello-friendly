@@ -1,11 +1,13 @@
 {
   "name": "erts-united-bot",
-  "version": "3.0.0",
-  "description": "erts United Discord bot",
+  "version": "4.0.0",
+  "private": true,
+  "description": "erts United Discord bot with interactive 7v7 friendlies, match results, activity reminders, moderation, and music",
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "check": "node --check index.js"
   },
   "engines": {
     "node": ">=22.12.0"
