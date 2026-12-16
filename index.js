@@ -119,7 +119,6 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Concurrent helper for fast DMs (respects Discord rate limits better)
 async function processInBatches(items, batchSize, fn) {
   const results = [];
   for (let i = 0; i < items.length; i += batchSize) {
@@ -237,7 +236,6 @@ async function checkFriendlyInactivity() {
   let checked = 0;
   let reminded = 0;
   let failed = 0;
-  let changed = false;
 
   const membersToRemind = [];
   for (const member of members.values()) {
@@ -255,7 +253,7 @@ async function checkFriendlyInactivity() {
     const record = friendlyActivity[member.id];
     const days = Math.floor((Date.now() - (record?.lastFriendlyAt || Math.max(member.joinedTimestamp || trackingStartedAt, trackingStartedAt))) / DAY_MS);
     await member.send(
-      `âš ï¸ **erts United Friendly Activity Reminder**\n\n` +
+      `⚠️ **erts United Friendly Activity Reminder**\n\n` +
       `You have not claimed or registered a friendly for **${days} days**.\n\n` +
       `The club expects at least one friendly every two weeks.\n\n` +
       `Recorded friendlies: **${record?.friendlyCount || 0}**\n` +
@@ -278,8 +276,8 @@ async function checkFriendlyInactivity() {
     return true;
   });
 
-  reminded = results.filter(r => r.status === "fulfilled").length;
-  failed = results.filter(r => r.status === "rejected").length;
+  reminded = results.filter((r) => r.status === "fulfilled").length;
+  failed = results.filter((r) => r.status === "rejected").length;
   if (reminded > 0) await saveFriendlyActivity();
 
   console.log(`Friendly scan: checked ${checked}; DMs sent ${reminded}; failed ${failed}.`);
@@ -318,15 +316,15 @@ function getSlotText(state, position) {
   const primary = state.lineup[position] ? `<@${state.lineup[position]}>` : "`OPEN`";
   const subs = (state.substitutes || []).filter((entry) => entry.position === position);
   const substituteText = subs.length
-    ? ` Â· Sub: ${subs.map((entry) => `<@${entry.userId}>`).join(", ")}`
+    ? ` · Sub: ${subs.map((entry) => `<@${entry.userId}>`).join(", ")}`
     : "";
   return `**${POSITION_LABELS[position] || position}:** ${primary}${substituteText}`;
 }
 
 function formatNeedAdd(state) {
   if (!state.needsAdd?.length) return "None";
-  const shown = state.needsAdd.slice(0, 10).map((entry) => `â€¢ <@${entry.userId}> Â· \`${entry.robloxUsername}\``);
-  if (state.needsAdd.length > 10) shown.push(`â€¢ +${state.needsAdd.length - 10} more`);
+  const shown = state.needsAdd.slice(0, 10).map((entry) => `• <@${entry.userId}> · \`${entry.robloxUsername}\``);
+  if (state.needsAdd.length > 10) shown.push(`• +${state.needsAdd.length - 10} more`);
   return shown.join("\n");
 }
 
@@ -342,21 +340,21 @@ function buildFriendlyEmbed(state) {
 
   const embed = new EmbedBuilder()
     .setColor(lineupIsComplete(state) ? 0x2ecc71 : 0x3498db)
-    .setTitle("âš½ erts United 7v7 Friendly")
+    .setTitle("⚽ erts United 7v7 Friendly")
     .setDescription(
       `**Formation:** \`${state.formation}\`\n` +
       `**Host:** <@${state.hostId}>\n\n` +
       positions.map((p) => getSlotText(state, p.key)).join("\n") +
       `\n\n**Unassigned Substitutes**\n` +
-      (reserveOnly.length ? reserveOnly.map((e) => `â€¢ <@${e.userId}>`).join("\n") : "None") +
-      `\n\n**âž• Need Added**\n${formatNeedAdd(state)}`
+      (reserveOnly.length ? reserveOnly.map((e) => `• <@${e.userId}>`).join("\n") : "None") +
+      `\n\n**➕ Need Added**\n${formatNeedAdd(state)}`
     )
     .setFooter({
-      text: `${filled}/7 filled${open.length ? ` Â· Open: ${open.join(", ")}` : " Â· Lineup complete"}`,
+      text: `${filled}/7 filled${open.length ? ` · Open: ${open.join(", ")}` : " · Lineup complete"}`,
     });
 
   if (state.linkSent) {
-    embed.setFooter({ text: "Link sent Â· Results panel active below" });
+    embed.setFooter({ text: "Link sent · Results panel active below" });
   }
 
   return embed;
@@ -373,7 +371,7 @@ function buildLineupComponents(state) {
       row.addComponents(
         new ButtonBuilder()
           .setCustomId(`pos:${state.messageId}:${position.key}`)
-          .setLabel(`${position.label}${filled ? " âœ“" : ""}`)
+          .setLabel(`${position.label}${filled ? " ✓" : ""}`)
           .setStyle(filled ? ButtonStyle.Success : ButtonStyle.Primary)
       );
     }
@@ -382,7 +380,7 @@ function buildLineupComponents(state) {
 
   rows.push(
     new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId(`needadd:${state.messageId}`).setLabel("âž• Need Add").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(`needadd:${state.messageId}`).setLabel("➕ Need Add").setStyle(ButtonStyle.Secondary),
       new ButtonBuilder().setCustomId(`end:${state.messageId}`).setLabel("End Friendly").setStyle(ButtonStyle.Danger)
     )
   );
@@ -520,10 +518,6 @@ async function sendFriendlyInitialMessage(channel, hostId) {
   return state;
 }
 
-// ============================================================
-// ROBLOX USERNAME VERIFICATION
-// ============================================================
-
 async function verifyRobloxUsername(username) {
   const response = await fetch("https://users.roblox.com/v1/usernames/users", {
     method: "POST",
@@ -552,10 +546,6 @@ function cleanupPendingRobloxRequests() {
   }
 }
 
-// ============================================================
-// FRIENDLY DMS + ROBLOX LINK + RESULTS PANEL
-// ============================================================
-
 async function notifyGuildOfFriendly(state) {
   let guild;
   try {
@@ -575,7 +565,6 @@ async function notifyGuildOfFriendly(state) {
 
   const channelUrl = `https://discord.com/channels/${state.guildId}/${state.channelId}`;
   const open = getFormationPositions(state).filter((p) => !state.lineup[p.key]).map((p) => p.label);
-
   const nonBots = [...members.values()].filter((m) => !m.user.bot);
 
   const results = await processInBatches(nonBots, 10, async (member) => {
@@ -586,7 +575,7 @@ async function notifyGuildOfFriendly(state) {
       : `You have no friendly recorded yet (${days} day(s) tracked).`;
 
     await member.send(
-      `âš½ **A friendly is starting in erts United!**\n\n` +
+      `⚽ **A friendly is starting in erts United!**\n\n` +
       `**Channel:** <#${state.channelId}>\n` +
       `**Open positions (${open.length}/7):** ${open.length ? open.join(", ") : "None"}\n` +
       `**Formation:** ${state.formation}\n` +
@@ -597,8 +586,8 @@ async function notifyGuildOfFriendly(state) {
     );
   });
 
-  const sent = results.filter(r => r.status === "fulfilled").length;
-  const failed = results.filter(r => r.status === "rejected").length;
+  const sent = results.filter((r) => r.status === "fulfilled").length;
+  const failed = results.filter((r) => r.status === "rejected").length;
   console.log(`Friendly start DMs: ${sent} sent; ${failed} failed.`);
   return { sent, failed };
 }
@@ -621,7 +610,7 @@ function buildResultsPanelEmbed(state) {
 
   return new EmbedBuilder()
     .setColor(color)
-    .setTitle("ðŸ“‹ erts United Friendly Results")
+    .setTitle("📋 erts United Friendly Results")
     .setDescription(`**erts United ${result.home} - ${result.away} ${result.opponent || "Opponent"}**`)
     .addFields(
       { name: "Opponent", value: result.opponent || "Not set", inline: true },
@@ -631,7 +620,7 @@ function buildResultsPanelEmbed(state) {
       { name: "Assists", value: (result.assists || "Not recorded").slice(0, 1024) },
       { name: "Man of the Match", value: (result.motm || "Not recorded").slice(0, 1024) }
     )
-    .setFooter({ text: "Friendly Hosters only Â· Use buttons to update" });
+    .setFooter({ text: "Friendly Hosters only · Use buttons to update" });
 }
 
 function buildResultsComponents(state) {
@@ -699,7 +688,7 @@ async function openResultsModal(interaction, state) {
 async function publishFriendlyResult(state, interaction) {
   const result = state.result;
   const outcome = result.home > result.away ? "WIN" : result.home < result.away ? "LOSS" : "DRAW";
-  const outcomeText = outcome === "WIN" ? "ðŸ† ERTS UNITED WIN" : outcome === "LOSS" ? "âŒ ERTS UNITED LOSS" : "ðŸ¤ MATCH DRAW";
+  const outcomeText = outcome === "WIN" ? "🏆 ERTS UNITED WIN" : outcome === "LOSS" ? "❌ ERTS UNITED LOSS" : "🤝 MATCH DRAW";
   const color = outcome === "WIN" ? 0x2ecc71 : outcome === "LOSS" ? 0xe74c3c : 0xf1c40f;
 
   const report = new EmbedBuilder()
@@ -715,7 +704,7 @@ async function publishFriendlyResult(state, interaction) {
       { name: "Man of the Match", value: (result.motm || "Not recorded").slice(0, 1024) },
       { name: "Friendly channel", value: `[Open channel](https://discord.com/channels/${state.guildId}/${state.channelId})` }
     )
-    .setFooter({ text: "erts United Â· Official Friendly Report" })
+    .setFooter({ text: "erts United · Official Friendly Report" })
     .setTimestamp();
 
   const resultsChannel = await client.channels.fetch(RESULTS_CHANNEL_ID);
@@ -738,7 +727,7 @@ async function publishFriendlyResult(state, interaction) {
 
   await saveFriendlySessions();
   await updateResultsPanel(state);
-  await interaction.reply({ content: `âœ… Match report posted in <#${RESULTS_CHANNEL_ID}>.`, ephemeral: true });
+  await interaction.reply({ content: `✅ Match report posted in <#${RESULTS_CHANNEL_ID}>.`, ephemeral: true });
 }
 
 async function sendFriendlyLink(guild, reply, state, suppliedLink) {
@@ -782,10 +771,6 @@ async function sendFriendlyLink(guild, reply, state, suppliedLink) {
   await updateResultsPanel(state);
   await reply(`Roblox link sent to **${sent}** player(s). Failed: **${failed}**.\nResults panel is now under the lineup.`);
 }
-
-// ============================================================
-// FRIENDLY INTERACTION HANDLER
-// ============================================================
 
 function isFriendlyHoster(memberOrInteraction) {
   const member = memberOrInteraction?.member || memberOrInteraction;
@@ -902,7 +887,7 @@ async function handleFriendlyInteraction(interaction) {
     state.result.assists = interaction.fields.getTextInputValue("assists").trim() || "Not recorded";
     state.result.motm = interaction.fields.getTextInputValue("motm").trim() || "Not recorded";
     await updateResultsPanel(state);
-    await interaction.reply({ content: "âœ… Match details updated.", ephemeral: true });
+    await interaction.reply({ content: "✅ Match details updated.", ephemeral: true });
     return;
   }
 
@@ -928,8 +913,8 @@ async function handleFriendlyInteraction(interaction) {
   if (kind === "needadd" && interaction.isButton()) {
     addPendingRobloxRequest(interaction.user.id, state);
     try {
-      await interaction.user.send("âš½ **erts United Need Add**\nReply with your Roblox username only. It will be verified and added. Expires in 10 minutes.");
-      await interaction.reply({ content: "ðŸ“© Check your DMs and reply with your Roblox username.", ephemeral: true });
+      await interaction.user.send("⚽ **erts United Need Add**\nReply with your Roblox username only. It will be verified and added. Expires in 10 minutes.");
+      await interaction.reply({ content: "📩 Check your DMs and reply with your Roblox username.", ephemeral: true });
     } catch {
       pendingRobloxRequests.delete(interaction.user.id);
       await interaction.reply({ content: "Couldn't DM you. Enable DMs from this server and try again.", ephemeral: true });
@@ -939,7 +924,7 @@ async function handleFriendlyInteraction(interaction) {
 
   if (kind === "end" && interaction.isButton()) {
     if (!host) return interaction.reply({ content: "Only a Friendly Hoster can end this.", ephemeral: true });
-    await interaction.reply({ content: "ðŸ Friendly ended.", ephemeral: true });
+    await interaction.reply({ content: "🏁 Friendly ended.", ephemeral: true });
     await endFriendlyState(state, false);
     return;
   }
@@ -969,7 +954,7 @@ async function handleFriendlyInteraction(interaction) {
     if (!FORMATIONS[formation]) return interaction.reply({ content: "Invalid formation.", ephemeral: true });
     await applyFormation(state, formation);
     await updateFriendlyPanel(state);
-    await interaction.update({ content: `âœ… Formation changed to **${formation}**.`, components: [] });
+    await interaction.update({ content: `✅ Formation changed to **${formation}**.`, components: [] });
     return;
   }
 
@@ -980,7 +965,7 @@ async function handleFriendlyInteraction(interaction) {
     if (action === "remove") {
       removePlayerFromState(state, userId);
       await updateFriendlyPanel(state);
-      await interaction.update({ content: `âœ… <@${userId}> removed.`, components: [], allowedMentions: { parse: [] } });
+      await interaction.update({ content: `✅ <@${userId}> removed.`, components: [], allowedMentions: { parse: [] } });
       return;
     }
 
@@ -1008,7 +993,7 @@ async function handleFriendlyInteraction(interaction) {
       state.lineup[destination] = userId;
     }
     await updateFriendlyPanel(state);
-    await interaction.update({ content: `âœ… Position updated for <@${userId}>.`, components: [], allowedMentions: { parse: [] } });
+    await interaction.update({ content: `✅ Position updated for <@${userId}>.`, components: [], allowedMentions: { parse: [] } });
     return;
   }
 
@@ -1021,7 +1006,6 @@ async function handleFriendlyInteraction(interaction) {
     if (action === "publish") return publishFriendlyResult(state, interaction);
     await updateResultsPanel(state);
     await interaction.reply({ content: `Score: **erts United ${state.result.home} - ${state.result.away} ${state.result.opponent || "Opponent"}**`, ephemeral: true });
-    return;
   }
 }
 
@@ -1046,18 +1030,14 @@ async function endFriendlyState(state, purgeChannel) {
     if (request.channelId === state.channelId) pendingRobloxRequests.delete(userId);
   }
   if (state.message) {
-    await state.message.edit({ content: "ðŸ **This friendly has ended.**", embeds: [], components: [], allowedMentions: { parse: [] } }).catch(() => {});
+    await state.message.edit({ content: "🏁 **This friendly has ended.**", embeds: [], components: [], allowedMentions: { parse: [] } }).catch(() => {});
   }
   if (state.resultsPanelMessage) {
-    await state.resultsPanelMessage.edit({ content: "ðŸ **Results locked.**", embeds: [], components: [] }).catch(() => {});
+    await state.resultsPanelMessage.edit({ content: "🏁 **Results locked.**", embeds: [], components: [] }).catch(() => {});
   }
   await saveFriendlySessions();
   if (purgeChannel) await purgeChannelMessages(state.channelId);
 }
-
-// ============================================================
-// MESSAGE HELPERS + PROFANITY FILTER
-// ============================================================
 
 function isTargetGuildMessage(message) {
   return Boolean(message.guildId && client.guilds.cache.has(message.guildId));
@@ -1093,12 +1073,6 @@ async function sendLog(text) {
   }
 }
 
-function extractRoleMessage(message, role) {
-  const token = `<@&${role.id}>`;
-  const index = message.content.indexOf(token);
-  return index === -1 ? "" : message.content.slice(index + token.length).trim();
-}
-
 const DEFAULT_PROFANITY = [
   "fuck", "fucking", "fucked", "motherfucker", "shit", "shitty", "bullshit",
   "bitch", "bitches", "bastard", "asshole", "dick", "dickhead", "pussy",
@@ -1125,13 +1099,13 @@ async function handleRobloxUsernameDM(message) {
 
   if (request.expiresAt <= Date.now()) {
     pendingRobloxRequests.delete(message.author.id);
-    await message.reply("That Need Add request expired. Click **âž• Need Add** again in the friendly.");
+    await message.reply("That Need Add request expired. Click **➕ Need Add** again in the friendly.");
     return true;
   }
 
   const username = message.content.trim();
   if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) {
-    await message.reply("Send a Roblox username only (3â€“20 letters, numbers, or underscores).");
+    await message.reply("Send a Roblox username only (3–20 letters, numbers, or underscores).");
     return true;
   }
 
@@ -1174,14 +1148,10 @@ async function handleRobloxUsernameDM(message) {
     pendingRobloxRequests.delete(message.author.id);
     await recordFriendlyParticipation(message.author, state);
     await updateFriendlyPanel(state);
-    await message.reply(`âœ… Verified **${robloxUser.name}** and added you to **Need Added**.`);
+    await message.reply(`✅ Verified **${robloxUser.name}** and added you to **Need Added**.`);
   });
   return true;
 }
-
-// ============================================================
-// MUSIC SYSTEM (unchanged core, kept for completeness)
-// ============================================================
 
 function getMusicData(guildId) {
   if (!musicQueues.has(guildId)) {
@@ -1255,10 +1225,10 @@ async function playNextTrack(guildId) {
   if (!track) { data.current = null; return; }
   try {
     await playMusicTrack(guildId, track);
-    if (data.textChannel) await data.textChannel.send(`â–¶ï¸ Now playing: **${track.title}**`);
+    if (data.textChannel) await data.textChannel.send(`▶️ Now playing: **${track.title}**`);
   } catch {
     data.current = null;
-    if (data.textChannel) await data.textChannel.send("âš ï¸ Couldn't stream that track.").catch(() => {});
+    if (data.textChannel) await data.textChannel.send("⚠️ Couldn't stream that track.").catch(() => {});
     await playNextTrack(guildId);
   }
 }
@@ -1285,10 +1255,6 @@ async function purgeChannelMessages(channelId) {
   }
 }
 
-// ============================================================
-// MESSAGES: PROFANITY FILTER + ROBLOX DM REPLIES
-// ============================================================
-
 client.on("messageCreate", async (message) => {
   try {
     if (message.author.bot) return;
@@ -1310,50 +1276,24 @@ client.on("messageCreate", async (message) => {
   }
 });
 
-// ============================================================
-// SLASH COMMANDS
-// ============================================================
-
 const SLASH_COMMANDS = [
-  new SlashCommandBuilder()
-    .setName("friendly")
-    .setDescription("Start a 7v7 friendly panel and DM the club"),
-  new SlashCommandBuilder()
-    .setName("friendly-link")
-    .setDescription("DM the lineup the Roblox link and open the results panel")
-    .addStringOption((option) => option.setName("link").setDescription("Roblox game link").setRequired(false)),
-  new SlashCommandBuilder()
-    .setName("friendly-end")
-    .setDescription("End the friendly in this channel and clear it"),
-  new SlashCommandBuilder()
-    .setName("lineup")
-    .setDescription("Show the current friendly lineup"),
+  new SlashCommandBuilder().setName("friendly").setDescription("Start a 7v7 friendly panel and DM the club"),
+  new SlashCommandBuilder().setName("friendly-link").setDescription("DM the lineup the Roblox link and open the results panel").addStringOption((option) => option.setName("link").setDescription("Roblox game link").setRequired(false)),
+  new SlashCommandBuilder().setName("friendly-end").setDescription("End the friendly in this channel and clear it"),
+  new SlashCommandBuilder().setName("lineup").setDescription("Show the current friendly lineup"),
   new SlashCommandBuilder()
     .setName("activity")
     .setDescription("Friendly activity records")
-    .addSubcommand((sub) => sub
-      .setName("view")
-      .setDescription("View a player's friendly record")
-      .addUserOption((option) => option.setName("player").setDescription("Player to check")))
+    .addSubcommand((sub) => sub.setName("view").setDescription("View a player's friendly record").addUserOption((option) => option.setName("player").setDescription("Player to check")))
     .addSubcommand((sub) => sub.setName("scan").setDescription("Run the 14-day inactivity DM scan"))
     .addSubcommand((sub) => sub.setName("list").setDescription("List recorded players"))
-    .addSubcommand((sub) => sub
-      .setName("test")
-      .setDescription("Send a test reminder DM")
-      .addUserOption((option) => option.setName("player").setDescription("Player").setRequired(true))),
+    .addSubcommand((sub) => sub.setName("test").setDescription("Send a test reminder DM").addUserOption((option) => option.setName("player").setDescription("Player").setRequired(true))),
   new SlashCommandBuilder()
     .setName("result")
     .setDescription("Open the results panel, or post a quick result")
     .addStringOption((option) => option.setName("opponent").setDescription("Other team"))
     .addStringOption((option) => option.setName("score").setDescription("Example: 3-1"))
-    .addStringOption((option) => option
-      .setName("outcome")
-      .setDescription("win, draw, or loss")
-      .addChoices(
-        { name: "Win", value: "WIN" },
-        { name: "Draw", value: "DRAW" },
-        { name: "Loss", value: "LOSS" },
-      )),
+    .addStringOption((option) => option.setName("outcome").setDescription("win, draw, or loss").addChoices({ name: "Win", value: "WIN" }, { name: "Draw", value: "DRAW" }, { name: "Loss", value: "LOSS" })),
   new SlashCommandBuilder()
     .setName("absence")
     .setDescription("Pause inactivity reminders while you are away")
@@ -1369,17 +1309,9 @@ const SLASH_COMMANDS = [
     .setDescription("DM everyone with a role")
     .addRoleOption((option) => option.setName("role").setDescription("Role to message").setRequired(true))
     .addStringOption((option) => option.setName("message").setDescription("DM text").setRequired(true)),
-  new SlashCommandBuilder()
-    .setName("dm-all")
-    .setDescription("DM every club member")
-    .addStringOption((option) => option.setName("message").setDescription("DM text").setRequired(true)),
-  new SlashCommandBuilder()
-    .setName("join-vc")
-    .setDescription("Join the club voice channel"),
-  new SlashCommandBuilder()
-    .setName("play")
-    .setDescription("Play a song or add it to the queue")
-    .addStringOption((option) => option.setName("query").setDescription("Song name or YouTube URL").setRequired(true)),
+  new SlashCommandBuilder().setName("dm-all").setDescription("DM every club member").addStringOption((option) => option.setName("message").setDescription("DM text").setRequired(true)),
+  new SlashCommandBuilder().setName("join-vc").setDescription("Join the club voice channel"),
+  new SlashCommandBuilder().setName("play").setDescription("Play a song or add it to the queue").addStringOption((option) => option.setName("query").setDescription("Song name or YouTube URL").setRequired(true)),
   new SlashCommandBuilder().setName("skip").setDescription("Skip the current song"),
   new SlashCommandBuilder().setName("stop").setDescription("Stop music and clear the queue"),
   new SlashCommandBuilder().setName("loop").setDescription("Toggle looping the current song"),
@@ -1485,19 +1417,15 @@ async function handleSlashCommand(interaction) {
         .filter((record) => record?.userId)
         .sort((a, b) => (a.lastFriendlyAt || 0) - (b.lastFriendlyAt || 0))
         .slice(0, 20)
-        .map((record) => `â€¢ <@${record.userId}> Â· **${record.friendlyCount || 0}** Â· last: ${formatRelative(record.lastFriendlyAt)}`);
+        .map((record) => `• <@${record.userId}> · **${record.friendlyCount || 0}** · last: ${formatRelative(record.lastFriendlyAt)}`);
       return slashReply(interaction, rows.length ? `**Friendly activity**\n${rows.join("\n")}` : "No friendly activity has been recorded yet.");
     }
     const player = interaction.options.getUser("player");
     const targetId = player?.id || interaction.user.id;
-    const member = player
-      ? await interaction.guild.members.fetch(player.id).catch(() => null)
-      : interaction.member;
+    const member = player ? await interaction.guild.members.fetch(player.id).catch(() => null) : interaction.member;
     const record = friendlyActivity[targetId];
     const days = getInactiveDays(targetId, member?.joinedTimestamp);
-    const away = record?.absenceUntil && record.absenceUntil > Date.now()
-      ? `\nAway until ${formatRelative(record.absenceUntil)}.`
-      : "";
+    const away = record?.absenceUntil && record.absenceUntil > Date.now() ? `\nAway until ${formatRelative(record.absenceUntil)}.` : "";
     await interaction.reply({
       embeds: [activityEmbed(player?.username || interaction.user.username, record, days)],
       content: away || undefined,
@@ -1559,12 +1487,7 @@ async function handleSlashCommand(interaction) {
     const text = interaction.options.getString("message", true).slice(0, 1800);
     const alsoDm = interaction.options.getBoolean("dm") === true;
     await interaction.deferReply({ ephemeral: true });
-    const embed = new EmbedBuilder()
-      .setColor(0x263b70)
-      .setTitle("erts United")
-      .setDescription(text)
-      .setFooter({ text: interaction.user.tag })
-      .setTimestamp();
+    const embed = new EmbedBuilder().setColor(0x263b70).setTitle("erts United").setDescription(text).setFooter({ text: interaction.user.tag }).setTimestamp();
     await interaction.channel.send({ embeds: [embed] });
     if (!alsoDm) return slashReply(interaction, "Announcement posted.");
     const members = await interaction.guild.members.fetch();
@@ -1677,26 +1600,38 @@ async function handleSlashCommand(interaction) {
 
 async function registerSlashCommands() {
   const payload = SLASH_COMMANDS.map((command) => command.toJSON());
-  await client.application.commands.set([]);
-  console.log("Cleared old global commands, including the old /dmrole.");
-
-  const guilds = [...client.guilds.cache.values()];
-  if (!guilds.length) {
-    console.error("Bot is not in any server, so slash commands were not registered.");
+  if (!client.application) {
+    console.error("Application is not ready, so slash commands were not registered.");
     return;
   }
-  if (!client.guilds.cache.has(GUILD_ID)) {
-    console.warn(`Configured server ${GUILD_ID} was not found. Registering commands in every server this bot is in.`);
+  await client.application.fetch().catch((error) => console.error("Could not refresh the application:", error.message));
+
+  const guildCollection = await client.guilds.fetch().catch((error) => {
+    console.error("Could not fetch servers:", error.message);
+    return client.guilds.cache;
+  });
+  const guilds = [...guildCollection.values()];
+  console.log(`Bot is in ${guilds.length} server(s): ${guilds.map((guild) => `${guild.name} (${guild.id})`).join(", ") || "none"}`);
+
+  let registered = 0;
+  for (const partial of guilds) {
+    try {
+      const guild = await client.guilds.fetch(partial.id);
+      await guild.commands.set(payload);
+      registered += 1;
+      console.log(`Registered ${payload.length} slash commands in ${guild.name} (${guild.id}).`);
+    } catch (error) {
+      console.error(`Could not register commands in ${partial.name || partial.id}:`, error?.rawError || error?.message || error);
+    }
   }
-  for (const guild of guilds) {
-    await guild.commands.set(payload);
-    console.log(`Registered ${payload.length} slash commands in ${guild.name} (${guild.id}).`);
+
+  if (registered > 0) {
+    await client.application.commands.set([]);
+    console.log("Cleared old global commands, including the old /dmrole.");
+  } else {
+    console.error("No server accepted the new commands. The bot must be in the server, and the invite must include the applications.commands scope. Restart the bot after it has joined.");
   }
 }
-
-// ============================================================
-// STARTUP
-// ============================================================
 
 client.once("ready", async () => {
   console.log("========================================");
@@ -1712,6 +1647,9 @@ client.once("ready", async () => {
   } catch (error) {
     console.error("Slash command registration failed:", error);
   }
+  setTimeout(() => {
+    registerSlashCommands().catch((error) => console.error("Slash command retry failed:", error));
+  }, 20_000).unref();
 
   try {
     const fixedVoice = await client.channels.fetch(FIXED_VC_ID);
@@ -1729,6 +1667,11 @@ client.once("ready", async () => {
   setTimeout(() => checkFriendlyInactivity().catch(console.error), 30_000).unref();
   setInterval(() => checkFriendlyInactivity().catch(console.error), DAY_MS).unref();
   console.log("erts United Bot ready. Slash commands are registered.");
+});
+
+client.on("guildCreate", (guild) => {
+  console.log(`Joined ${guild.name} (${guild.id}). Registering slash commands.`);
+  registerSlashCommands().catch((error) => console.error("Slash command registration failed:", error));
 });
 
 setInterval(() => cleanupPendingRobloxRequests(), 60_000).unref();
