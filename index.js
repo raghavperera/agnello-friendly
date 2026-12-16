@@ -195,6 +195,11 @@ async function recordFriendlyParticipation(user, state) {
     record.friendlyCount = (record.friendlyCount || 0) + 1;
     record.lastFriendlyAt = Date.now();
     record.lastFriendlyId = friendlyId;
+    try {
+      await bumpStat(user.id, user.tag || user.username || user.id, "appearances", 1, `app:${friendlyId}`);
+    } catch (error) {
+      console.error("Could not record appearance:", error);
+    }
   }
   record.username = user.tag || user.username || record.username;
   friendlyActivity[user.id] = record;
@@ -627,10 +632,14 @@ function buildResultsComponents(state) {
   const result = state.result;
   return [
     new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId(`score:${state.messageId}:home`).setLabel(`+1 erts (${result.home})`).setStyle(ButtonStyle.Success),
-      new ButtonBuilder().setCustomId(`score:${state.messageId}:away`).setLabel(`+1 Opponent (${result.away})`).setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(`score:${state.messageId}:home`).setLabel(`+ erts ${result.home}`).setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`score:${state.messageId}:home-down`).setLabel("- erts").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(`score:${state.messageId}:away`).setLabel(`+ Opp ${result.away}`).setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(`score:${state.messageId}:away-down`).setLabel("- Opp").setStyle(ButtonStyle.Secondary),
+    ),
+    new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId(`score:${state.messageId}:details`).setLabel("Edit details").setStyle(ButtonStyle.Primary),
-      new ButtonBuilder().setCustomId(`score:${state.messageId}:publish`).setLabel("Publish result").setStyle(ButtonStyle.Secondary)
+      new ButtonBuilder().setCustomId(`score:${state.messageId}:publish`).setLabel("Publish result").setStyle(ButtonStyle.Success),
     ),
   ];
 }
@@ -725,6 +734,21 @@ async function publishFriendlyResult(state, interaction) {
     result.reportMessageId = posted.id;
   }
 
+  await applyMatchOutcome(state);
+  await pushHistory({
+    id: result.historyId || state.messageId,
+    at: Date.now(),
+    opponent: result.opponent || "Opponent",
+    home: result.home,
+    away: result.away,
+    outcome,
+    formation: state.formation,
+    scorers: result.scorers || "Not recorded",
+    assists: result.assists || "Not recorded",
+    motm: result.motm || "Not recorded",
+    channelId: state.channelId,
+  });
+  result.historyId = result.historyId || state.messageId;
   await saveFriendlySessions();
   await updateResultsPanel(state);
   await interaction.reply({ content: `✅ Match report posted in <#${RESULTS_CHANNEL_ID}>.`, ephemeral: true });
@@ -1002,6 +1026,8 @@ async function handleFriendlyInteraction(interaction) {
     const action = parts[2];
     if (action === "home") state.result.home = Math.min(99, state.result.home + 1);
     if (action === "away") state.result.away = Math.min(99, state.result.away + 1);
+    if (action === "home-down") state.result.home = Math.max(0, state.result.home - 1);
+    if (action === "away-down") state.result.away = Math.max(0, state.result.away - 1);
     if (action === "details") return openResultsModal(interaction, state);
     if (action === "publish") return publishFriendlyResult(state, interaction);
     await updateResultsPanel(state);
@@ -1015,11 +1041,20 @@ client.on("interactionCreate", async (interaction) => {
       await handleSlashCommand(interaction);
       return;
     }
+    const kind = typeof interaction.customId === "string" ? interaction.customId.split(":")[0] : "";
+    if (["train", "trial", "trialmanage", "trialset", "poll", "ev", "musicpick"].includes(kind)) {
+      await handleClubInteraction(interaction);
+      return;
+    }
     await handleFriendlyInteraction(interaction);
   } catch (error) {
     console.error("Interaction error:", error);
-    if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
-      await interaction.reply({ content: "Something went wrong. Check the Render logs.", ephemeral: true }).catch(() => {});
+    if (!interaction.isRepliable()) return;
+    const text = "Something went wrong. Check the Render logs.";
+    if (!interaction.replied && !interaction.deferred) {
+      await interaction.reply({ content: text, ephemeral: true }).catch(() => {});
+    } else if (interaction.deferred && !interaction.replied) {
+      await interaction.followUp({ content: text, ephemeral: true }).catch(() => {});
     }
   }
 });
@@ -1146,6 +1181,13 @@ async function handleRobloxUsernameDM(message) {
       robloxUserId: robloxUser.id,
     });
     pendingRobloxRequests.delete(message.author.id);
+    try {
+      const profile = ensurePlayer(message.author);
+      profile.robloxUsername = robloxUser.name;
+      await players.save();
+    } catch (error) {
+      console.error("Could not save Roblox profile:", error);
+    }
     await recordFriendlyParticipation(message.author, state);
     await updateFriendlyPanel(state);
     await message.reply(`✅ Verified **${robloxUser.name}** and added you to **Need Added**.`);
@@ -1156,7 +1198,7 @@ async function handleRobloxUsernameDM(message) {
 function getMusicData(guildId) {
   if (!musicQueues.has(guildId)) {
     const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Pause } });
-    const data = { queue: [], current: null, loop: false, skipCurrent: false, player, connection: null, textChannel: null };
+    const data = { queue: [], current: null, loop: false, skipCurrent: false, volume: 80, resource: null, player, connection: null, textChannel: null };
 
     player.on(AudioPlayerStatus.Idle, async () => {
       const current = musicQueues.get(guildId);
@@ -1167,6 +1209,7 @@ function getMusicData(guildId) {
       }
       current.skipCurrent = false;
       current.current = null;
+      current.resource = null;
       await playNextTrack(guildId);
     });
 
@@ -1174,6 +1217,7 @@ function getMusicData(guildId) {
       const current = musicQueues.get(guildId);
       if (!current) return;
       current.current = null;
+      current.resource = null;
       await playNextTrack(guildId);
     });
 
@@ -1197,22 +1241,57 @@ async function connectToVoice(channel) {
   return connection;
 }
 
-async function getTrackFromQuery(query) {
-  const validation = play.yt_validate(query);
+async function searchTracks(query) {
+  const trimmed = String(query || "").trim();
+  if (!trimmed) throw new Error("Type a song name.");
+  const validation = play.yt_validate(trimmed);
+  if (validation === "playlist") throw new Error("Playlists are not supported. Search a song name instead.");
   if (validation === "video") {
-    const info = await play.video_info(query);
-    return { title: info.video_details?.title || "Unknown", url: info.video_details?.url || query };
+    const info = await play.video_info(trimmed);
+    return [{
+      title: info.video_details?.title || "Unknown",
+      url: info.video_details?.url || trimmed,
+      duration: info.video_details?.durationRaw || "",
+    }];
   }
-  const results = await play.search(query, { limit: 1 });
-  if (!results?.length || !results[0].url) throw new Error("No match found.");
-  return { title: results[0].title || "Unknown", url: results[0].url };
+  if (/^https?:\/\//i.test(trimmed)) throw new Error("Use a song name, or one YouTube video link.");
+  const results = await play.search(trimmed, { limit: 5 });
+  const tracks = (results || []).filter((item) => item?.url).slice(0, 5).map((item) => ({
+    title: item.title || "Unknown",
+    url: item.url,
+    duration: item.durationRaw || "",
+  }));
+  if (!tracks.length) throw new Error("No match found.");
+  return tracks;
+}
+
+function inBotVoice(interaction) {
+  const data = musicQueues.get(interaction.guild?.id);
+  const botChannelId = data?.connection?.joinConfig?.channelId;
+  return Boolean(botChannelId && interaction.member?.voice?.channelId === botChannelId);
+}
+
+async function enqueueTrack(guild, voiceChannel, textChannel, track) {
+  const data = getMusicData(guild.id);
+  if (!data.connection || data.connection.state.status === VoiceConnectionStatus.Destroyed || data.connection.joinConfig.channelId !== voiceChannel.id) {
+    data.connection = await connectToVoice(voiceChannel);
+    data.connection.subscribe(data.player);
+  }
+  data.textChannel = textChannel;
+  const wasPlaying = Boolean(data.current);
+  data.queue.push(track);
+  if (!wasPlaying) await playNextTrack(guild.id);
+  return wasPlaying ? "queued" : "started";
 }
 
 async function playMusicTrack(guildId, track) {
   const data = getMusicData(guildId);
   if (!data.connection) throw new Error("Not connected to voice.");
   const stream = await play.stream(track.url, { quality: 2, discordPlayerCompatibility: true });
-  const resource = createAudioResource(stream.stream, { inputType: stream.type });
+  const resource = createAudioResource(stream.stream, { inputType: stream.type, inlineVolume: true });
+  const level = Math.min(100, Math.max(1, data.volume || 80)) / 100;
+  resource.volume?.setVolume(level);
+  data.resource = resource;
   data.current = track;
   data.player.play(resource);
   data.connection.subscribe(data.player);
@@ -1222,12 +1301,14 @@ async function playNextTrack(guildId) {
   const data = musicQueues.get(guildId);
   if (!data) return;
   const track = data.queue.shift();
-  if (!track) { data.current = null; return; }
+  if (!track) { data.current = null; data.resource = null; return; }
   try {
     await playMusicTrack(guildId, track);
-    if (data.textChannel) await data.textChannel.send(`▶️ Now playing: **${track.title}**`);
+    const length = track.duration ? ` (${track.duration})` : "";
+    if (data.textChannel) await data.textChannel.send(`▶️ Now playing: **${track.title}**${length}`);
   } catch {
     data.current = null;
+    data.resource = null;
     if (data.textChannel) await data.textChannel.send("⚠️ Couldn't stream that track.").catch(() => {});
     await playNextTrack(guildId);
   }
@@ -1276,6 +1357,1027 @@ client.on("messageCreate", async (message) => {
   }
 });
 
+// ============================================================
+// CLUB PROFILES, STATS, TRAINING, TRIALS, EVENTS, POLLS
+// ============================================================
+
+const PLAYERS_FILE = process.env.PLAYERS_FILE || "./data/players.json";
+const STATS_FILE = process.env.STATS_FILE || "./data/stats.json";
+const EVENTS_FILE = process.env.EVENTS_FILE || "./data/events.json";
+const HISTORY_FILE = process.env.HISTORY_FILE || "./data/match-history.json";
+const POLLS_FILE = process.env.POLLS_FILE || "./data/polls.json";
+const TRAININGS_FILE = process.env.TRAININGS_FILE || "./data/trainings.json";
+const TRIALS_FILE = process.env.TRIALS_FILE || "./data/trials.json";
+
+const PROFILE_POSITIONS = ["GK", "LB", "CB", "RB", "LM", "CM", "RM", "LW", "RW", "CDM", "CAM", "ST"];
+const TRIAL_LABELS = { pending: "Pending", accepted: "Accepted", reserve: "Reserve", declined: "Not selected" };
+
+const activeTrainings = new Map();
+const activeTrials = new Map();
+const pendingMusicPicks = new Map();
+
+function createJsonStore(file, fallback) {
+  let data = fallback();
+  let queue = Promise.resolve();
+  const expectArray = Array.isArray(data);
+  return {
+    get data() { return data; },
+    set data(value) { data = value; },
+    async load() {
+      try {
+        const parsed = JSON.parse(await readFile(file, "utf8"));
+        const ok = expectArray ? Array.isArray(parsed) : Boolean(parsed) && typeof parsed === "object" && !Array.isArray(parsed);
+        if (ok) data = parsed;
+      } catch (error) {
+        if (error?.code !== "ENOENT") console.error(`Could not load ${file}:`, error);
+      }
+    },
+    save() {
+      queue = queue.then(async () => {
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, JSON.stringify(data, null, 2), "utf8");
+      }).catch((error) => console.error(`Could not save ${file}:`, error));
+      return queue;
+    },
+  };
+}
+
+const players = createJsonStore(PLAYERS_FILE, () => ({}));
+const clubStats = createJsonStore(STATS_FILE, () => ({}));
+const eventsStore = createJsonStore(EVENTS_FILE, () => []);
+const historyStore = createJsonStore(HISTORY_FILE, () => []);
+const pollsStore = createJsonStore(POLLS_FILE, () => ({}));
+
+let trainingsWriteQueue = Promise.resolve();
+let trialsWriteQueue = Promise.resolve();
+
+function clip(value, max = 1024) {
+  const text = String(value ?? "").trim();
+  const safe = text || "None";
+  return safe.length <= max ? safe : `${safe.slice(0, max - 3)}...`;
+}
+
+function cleanLabel(value, max = 80) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return (text || "Option").slice(0, max);
+}
+
+function formatMentions(ids, max = 15) {
+  if (!ids?.length) return "None";
+  const lines = ids.slice(0, max).map((id) => `• <@${id}>`);
+  if (ids.length > max) lines.push(`• +${ids.length - max} more`);
+  return clip(lines.join("\n"));
+}
+
+function ensurePlayer(user) {
+  const current = players.data[user.id] || {
+    userId: user.id,
+    username: user.tag || user.username || user.id,
+    preferredPositions: [],
+    bio: "",
+    robloxUsername: "",
+    jersey: null,
+  };
+  current.username = user.tag || user.username || current.username;
+  players.data[user.id] = current;
+  return current;
+}
+
+function ensureStat(userId, username) {
+  if (!clubStats.data[userId]) {
+    clubStats.data[userId] = {
+      userId,
+      username: username || userId,
+      appearances: 0,
+      goals: 0,
+      assists: 0,
+      motm: 0,
+      wins: 0,
+      draws: 0,
+      losses: 0,
+      trainings: 0,
+      trials: 0,
+      keys: [],
+      outcomes: {},
+    };
+  }
+  if (username) clubStats.data[userId].username = username;
+  return clubStats.data[userId];
+}
+
+async function bumpStat(userId, username, field, amount = 1, uniqueKey = null) {
+  const record = ensureStat(userId, username);
+  record.keys ||= [];
+  if (uniqueKey) {
+    if (record.keys.includes(uniqueKey)) return false;
+    record.keys.push(uniqueKey);
+    if (record.keys.length > 800) record.keys = record.keys.slice(-800);
+  }
+  record[field] = Math.max(0, (record[field] || 0) + amount);
+  await clubStats.save();
+  return true;
+}
+
+async function addStat(userId, username, field, amount) {
+  const record = ensureStat(userId, username);
+  record[field] = Math.max(0, (record[field] || 0) + amount);
+  await clubStats.save();
+  return record[field];
+}
+
+async function syncAppearanceFloor() {
+  let changed = false;
+  for (const record of Object.values(friendlyActivity)) {
+    if (!record?.userId || !(record.friendlyCount > 0)) continue;
+    const stat = ensureStat(record.userId, record.username);
+    if ((stat.appearances || 0) < record.friendlyCount) {
+      stat.appearances = record.friendlyCount;
+      changed = true;
+    }
+  }
+  if (changed) await clubStats.save();
+}
+
+function appendNote(current, bit) {
+  if (!current || current === "Not recorded") return bit.slice(0, 900);
+  return `${current}, ${bit}`.slice(0, 900);
+}
+
+async function noteFriendlyStat(state, kind, name, amount) {
+  if (!state?.result) return;
+  const bit = amount > 1 ? `${name} (${amount})` : name;
+  if (kind === "goal") state.result.scorers = appendNote(state.result.scorers, bit);
+  if (kind === "assist") state.result.assists = appendNote(state.result.assists, bit);
+  if (kind === "motm") state.result.motm = name.slice(0, 100);
+  if (state.linkSent) await updateResultsPanel(state);
+  else await saveFriendlySessions();
+}
+
+async function applyMatchOutcome(state) {
+  const result = state.result;
+  const outcome = result.home > result.away ? "WIN" : result.home < result.away ? "LOSS" : "DRAW";
+  const field = outcome === "WIN" ? "wins" : outcome === "LOSS" ? "losses" : "draws";
+  for (const userId of getRosterIds(state)) {
+    const record = ensureStat(userId, friendlyActivity[userId]?.username || userId);
+    record.outcomes ||= {};
+    const previous = record.outcomes[state.messageId];
+    if (previous === outcome) continue;
+    if (previous === "WIN") record.wins = Math.max(0, (record.wins || 0) - 1);
+    if (previous === "LOSS") record.losses = Math.max(0, (record.losses || 0) - 1);
+    if (previous === "DRAW") record.draws = Math.max(0, (record.draws || 0) - 1);
+    record[field] = (record[field] || 0) + 1;
+    record.outcomes[state.messageId] = outcome;
+    const keys = Object.keys(record.outcomes);
+    if (keys.length > 400) {
+      for (const key of keys.slice(0, keys.length - 400)) delete record.outcomes[key];
+    }
+  }
+  await clubStats.save();
+  return outcome;
+}
+
+async function pushHistory(entry) {
+  const list = historyStore.data;
+  const index = list.findIndex((item) => item.id === entry.id);
+  if (index >= 0) list[index] = { ...list[index], ...entry, at: list[index].at || entry.at };
+  else list.unshift(entry);
+  if (list.length > 80) list.length = 80;
+  await historyStore.save();
+}
+
+function parsePositions(input) {
+  const unique = [...new Set(String(input || "").split(/[,/|]+/).map((part) => part.trim().toUpperCase()).filter(Boolean))];
+  if (!unique.length || unique.length > 3) return { error: "Pick 1 to 3 positions. Example: ST, CAM, LW" };
+  if (unique.some((position) => !PROFILE_POSITIONS.includes(position))) {
+    return { error: `Use only: ${PROFILE_POSITIONS.join(", ")}` };
+  }
+  return { positions: unique };
+}
+
+function parseEventTime(input) {
+  const trimmed = String(input || "").trim();
+  if (/^\d{10}$/.test(trimmed)) return Number(trimmed) * 1000;
+  if (/^\d{13}$/.test(trimmed)) return Number(trimmed);
+  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?$/);
+  if (!match) return null;
+  const when = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4] || 18), Number(match[5] || 0));
+  return Number.isNaN(when) ? null : when;
+}
+
+function upcomingEvents() {
+  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  return eventsStore.data
+    .filter((event) => !event.cancelled && event.when >= cutoff)
+    .sort((a, b) => a.when - b.when);
+}
+
+function eventCounts(event) {
+  const counts = { yes: [], no: [], maybe: [] };
+  for (const [userId, choice] of Object.entries(event.rsvps || {})) {
+    if (counts[choice]) counts[choice].push(userId);
+  }
+  return counts;
+}
+
+function buildPlayerEmbed(title, userId, joinedTimestamp = null) {
+  const profile = players.data[userId] || {};
+  const stat = clubStats.data[userId] || {};
+  const activity = friendlyActivity[userId];
+  const days = getInactiveDays(userId, joinedTimestamp);
+  const embed = new EmbedBuilder()
+    .setColor(0x263b70)
+    .setTitle(clip(title, 250))
+    .addFields(
+      { name: "Positions", value: clip((profile.preferredPositions || []).join(", ") || "Not set", 200), inline: true },
+      { name: "Jersey", value: profile.jersey === 0 || profile.jersey ? String(profile.jersey) : "Not set", inline: true },
+      { name: "Roblox", value: clip(profile.robloxUsername || "Not set", 100), inline: true },
+      { name: "Bio", value: clip(profile.bio || "No bio yet.", 1024) },
+      { name: "Appearances", value: String(stat.appearances || 0), inline: true },
+      { name: "Goals", value: String(stat.goals || 0), inline: true },
+      { name: "Assists", value: String(stat.assists || 0), inline: true },
+      { name: "MOTM", value: String(stat.motm || 0), inline: true },
+      { name: "Record", value: `${stat.wins || 0}W ${stat.draws || 0}D ${stat.losses || 0}L`, inline: true },
+      { name: "Trainings", value: String(stat.trainings || 0), inline: true },
+      { name: "Trials", value: String(stat.trials || 0), inline: true },
+      { name: "Friendlies", value: String(activity?.friendlyCount || 0), inline: true },
+      { name: "Last friendly", value: formatRelative(activity?.lastFriendlyAt), inline: true },
+      { name: "Days since", value: String(days), inline: true },
+    )
+    .setFooter({ text: "Training and trials do not replace the 14-day friendly." });
+  if (activity?.absenceUntil && activity.absenceUntil > Date.now()) {
+    embed.addFields({ name: "Away", value: `Until ${formatRelative(activity.absenceUntil)}` });
+  }
+  return embed;
+}
+
+function helpEmbeds() {
+  const everyone = [
+    ["help", "Show this list"],
+    ["card", "Your profile, stats, and activity"],
+    ["profile view", "View a player card"],
+    ["profile positions", "Set up to 3 positions, like ST, CAM, LW"],
+    ["profile bio / roblox / jersey", "Update your card"],
+    ["stats view", "Goals, assists, MOTM, and record"],
+    ["leaderboard", "Club rankings"],
+    ["compare", "Compare two players"],
+    ["depth", "Who prefers each position"],
+    ["history", "Recent results"],
+    ["formations", "All 7v7 formations"],
+    ["open", "Open spots in this channel"],
+    ["lineup", "Current friendly lineup"],
+    ["absence", "Pause inactivity reminders"],
+    ["event list / event rsvp", "See events and answer yes, no, or maybe"],
+    ["rules / invite / ping", "Club info and bot status"],
+  ].map(([command, description]) => `**/${command}** — ${description}`).join("\n");
+  const host = [
+    ["friendly / friendly-link / friendly-end", "Run a 7v7 friendly"],
+    ["training / training-link / training-end", "Run a training signup"],
+    ["trial / trial-link / trial-end", "Run trials and set statuses"],
+    ["result", "Score buttons, or post a quick result"],
+    ["stats goal / assist / motm / undo", "Record match stats"],
+    ["event add / event cancel", "Schedule or cancel an event"],
+    ["poll", "Post a poll"],
+    ["announce / dm-role / dm-all", "Message the club"],
+    ["activity scan / list / test", "Friendly reminders"],
+  ].map(([command, description]) => `**/${command}** — ${description}`).join("\n");
+  const music = [
+    ["play", "Search any song name. A YouTube link is optional"],
+    ["play choose:True", "Pick from the top matches"],
+    ["pause / resume / skip / stop", "Control playback"],
+    ["loop / volume / np", "Repeat, volume, and now playing"],
+    ["queue / shuffle / remove / clear", "Manage the queue"],
+    ["join-vc", "Join the club voice channel"],
+  ].map(([command, description]) => `**/${command}** — ${description}`).join("\n");
+  return [
+    new EmbedBuilder().setColor(0x263b70).setTitle("erts United commands").setDescription(clip(everyone, 4096)),
+    new EmbedBuilder().setColor(0x1f8b4c).setTitle("Friendly Hoster commands").setDescription(clip(host, 4096)),
+    new EmbedBuilder().setColor(0x8e44ad).setTitle("Music").setDescription(clip(music, 4096)).setFooter({ text: "Song search works with a name. You do not need a link." }),
+  ];
+}
+
+function rulesText() {
+  return [
+    "**erts United club rules**",
+    "1. Be respectful in chat, voice, and DMs.",
+    "2. Play at least one friendly every 14 days, or use /absence if you are away.",
+    "3. If you claim a spot, show up. Tell a Friendly Hoster if you have to leave.",
+    "4. Use the position buttons. Do not spam the lineup.",
+    "5. Press Need Add and reply with your Roblox username when you need an in-game invite.",
+    "6. Training and trials are extra. They do not replace a friendly.",
+    "7. Only Friendly Hosters start sessions, post results, and make announcements.",
+    "8. Listen to the host during friendlies, training, and trials.",
+  ].join("\n");
+}
+
+function saveTrainings() {
+  trainingsWriteQueue = trainingsWriteQueue.then(async () => {
+    await mkdir(path.dirname(TRAININGS_FILE), { recursive: true });
+    const data = [...activeTrainings.values()].map(serializeTraining);
+    await writeFile(TRAININGS_FILE, JSON.stringify(data, null, 2), "utf8");
+  }).catch((error) => console.error("Could not save trainings:", error));
+  return trainingsWriteQueue;
+}
+
+function saveTrials() {
+  trialsWriteQueue = trialsWriteQueue.then(async () => {
+    await mkdir(path.dirname(TRIALS_FILE), { recursive: true });
+    const data = [...activeTrials.values()].map(serializeTrial);
+    await writeFile(TRIALS_FILE, JSON.stringify(data, null, 2), "utf8");
+  }).catch((error) => console.error("Could not save trials:", error));
+  return trialsWriteQueue;
+}
+
+function serializeTraining(state) {
+  return {
+    channelId: state.channelId,
+    messageId: state.messageId,
+    guildId: state.guildId,
+    hostId: state.hostId,
+    createdAt: state.createdAt,
+    players: state.players || [],
+    linkSent: Boolean(state.linkSent),
+    robloxLink: state.robloxLink || null,
+  };
+}
+
+function serializeTrial(state) {
+  return {
+    channelId: state.channelId,
+    messageId: state.messageId,
+    guildId: state.guildId,
+    hostId: state.hostId,
+    createdAt: state.createdAt,
+    applicants: state.applicants || [],
+    linkSent: Boolean(state.linkSent),
+    robloxLink: state.robloxLink || null,
+  };
+}
+
+function findTraining(messageId) {
+  return [...activeTrainings.values()].find((state) => state.messageId === messageId) || null;
+}
+
+function findTrial(messageId) {
+  return [...activeTrials.values()].find((state) => state.messageId === messageId) || null;
+}
+
+function buildTrainingEmbed(state) {
+  return new EmbedBuilder()
+    .setColor(0x1f8b4c)
+    .setTitle("erts United Training")
+    .setDescription(clip(
+      `**Host:** <@${state.hostId}>\n` +
+      `**Signed up:** ${state.players.length}\n\n` +
+      formatMentions(state.players, 30).replace(/^None$/, "Nobody yet. Press **Join**.") +
+      `\n\nTraining does not replace your 14-day friendly.` +
+      (state.linkSent ? "\n\nRoblox link has been sent." : ""),
+      4096,
+    ))
+    .setFooter({ text: "Join, then wait for the host to send the link." });
+}
+
+function buildTrainingComponents(state) {
+  return [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`train:join:${state.messageId}`).setLabel("Join").setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`train:leave:${state.messageId}`).setLabel("Leave").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(`train:end:${state.messageId}`).setLabel("End training").setStyle(ButtonStyle.Danger),
+    ),
+  ];
+}
+
+async function updateTrainingPanel(state) {
+  if (!state.message) {
+    const channel = await client.channels.fetch(state.channelId);
+    if (!channel?.isTextBased()) throw new Error("Training channel unavailable.");
+    state.message = await channel.messages.fetch(state.messageId);
+  }
+  await state.message.edit({
+    embeds: [buildTrainingEmbed(state)],
+    components: buildTrainingComponents(state),
+    allowedMentions: { parse: [] },
+  });
+  await saveTrainings();
+}
+
+async function endTrainingState(state) {
+  activeTrainings.delete(state.channelId);
+  if (state.message) {
+    await state.message.edit({ content: "Training ended.", embeds: [], components: [], allowedMentions: { parse: [] } }).catch(() => {});
+  }
+  await saveTrainings();
+}
+
+async function sendTrainingMessage(channel, hostId) {
+  const state = {
+    channelId: channel.id,
+    messageId: null,
+    guildId: channel.guild.id,
+    hostId,
+    createdAt: Date.now(),
+    players: [],
+    linkSent: false,
+    robloxLink: null,
+    message: null,
+  };
+  const message = await channel.send({
+    content: `@here <@&${FRIENDLY_HOSTER_ROLE_ID}>`,
+    embeds: [buildTrainingEmbed(state)],
+    components: [],
+    allowedMentions: { parse: ["everyone"], roles: [FRIENDLY_HOSTER_ROLE_ID] },
+  });
+  state.messageId = message.id;
+  state.message = message;
+  activeTrainings.set(channel.id, state);
+  await updateTrainingPanel(state);
+  return state;
+}
+
+function buildTrialEmbed(state) {
+  const groups = ["pending", "accepted", "reserve", "declined"].map((status) => {
+    const ids = state.applicants.filter((applicant) => applicant.status === status).map((applicant) => applicant.userId);
+    return `**${TRIAL_LABELS[status]} (${ids.length})**\n${formatMentions(ids, 10)}`;
+  });
+  return new EmbedBuilder()
+    .setColor(0xf1c40f)
+    .setTitle("erts United Trials")
+    .setDescription(clip(
+      `**Host:** <@${state.hostId}>\n` +
+      `**Applicants:** ${state.applicants.length}\n\n` +
+      groups.join("\n\n") +
+      `\n\nTrials do not replace your 14-day friendly.` +
+      (state.linkSent ? "\n\nRoblox link has been sent." : ""),
+      4096,
+    ))
+    .setFooter({ text: "Hosters use the menu to set Accepted, Reserve, or Not selected." });
+}
+
+function buildTrialComponents(state) {
+  const rows = [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`trial:join:${state.messageId}`).setLabel("Apply").setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`trial:leave:${state.messageId}`).setLabel("Withdraw").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(`trial:end:${state.messageId}`).setLabel("End trial").setStyle(ButtonStyle.Danger),
+    ),
+  ];
+  const options = state.applicants.slice(-25).map((applicant) => ({
+    label: cleanLabel(applicant.name || "Player", 90),
+    description: TRIAL_LABELS[applicant.status] || "Pending",
+    value: applicant.userId,
+  }));
+  if (options.length) {
+    rows.push(new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder()
+        .setCustomId(`trialmanage:${state.messageId}`)
+        .setPlaceholder("Hoster: review an applicant")
+        .addOptions(options),
+    ));
+  }
+  return rows;
+}
+
+async function updateTrialPanel(state) {
+  if (!state.message) {
+    const channel = await client.channels.fetch(state.channelId);
+    if (!channel?.isTextBased()) throw new Error("Trial channel unavailable.");
+    state.message = await channel.messages.fetch(state.messageId);
+  }
+  await state.message.edit({
+    embeds: [buildTrialEmbed(state)],
+    components: buildTrialComponents(state),
+    allowedMentions: { parse: [] },
+  });
+  await saveTrials();
+}
+
+async function endTrialState(state) {
+  activeTrials.delete(state.channelId);
+  if (state.message) {
+    await state.message.edit({ content: "Trials ended.", embeds: [], components: [], allowedMentions: { parse: [] } }).catch(() => {});
+  }
+  await saveTrials();
+}
+
+async function sendTrialMessage(channel, hostId) {
+  const state = {
+    channelId: channel.id,
+    messageId: null,
+    guildId: channel.guild.id,
+    hostId,
+    createdAt: Date.now(),
+    applicants: [],
+    linkSent: false,
+    robloxLink: null,
+    message: null,
+  };
+  const message = await channel.send({
+    content: `@here <@&${FRIENDLY_HOSTER_ROLE_ID}>`,
+    embeds: [buildTrialEmbed(state)],
+    components: [],
+    allowedMentions: { parse: ["everyone"], roles: [FRIENDLY_HOSTER_ROLE_ID] },
+  });
+  state.messageId = message.id;
+  state.message = message;
+  activeTrials.set(channel.id, state);
+  await updateTrialPanel(state);
+  return state;
+}
+
+async function loadTrainings() {
+  let saved = [];
+  try {
+    saved = JSON.parse(await readFile(TRAININGS_FILE, "utf8"));
+    if (!Array.isArray(saved)) saved = [];
+  } catch (error) {
+    if (error?.code !== "ENOENT") console.error("Could not load trainings:", error);
+  }
+  let restored = 0;
+  for (const data of saved) {
+    try {
+      const channel = await client.channels.fetch(data.channelId);
+      if (!channel?.isTextBased()) continue;
+      const message = await channel.messages.fetch(data.messageId);
+      const state = { ...data, players: data.players || [], message };
+      activeTrainings.set(state.channelId, state);
+      await updateTrainingPanel(state);
+      restored += 1;
+    } catch (error) {
+      activeTrainings.delete(data.channelId);
+      console.warn(`Could not restore training ${data.messageId}:`, error.message);
+    }
+  }
+  await saveTrainings();
+  console.log(`Training sessions restored: ${restored}`);
+}
+
+async function loadTrials() {
+  let saved = [];
+  try {
+    saved = JSON.parse(await readFile(TRIALS_FILE, "utf8"));
+    if (!Array.isArray(saved)) saved = [];
+  } catch (error) {
+    if (error?.code !== "ENOENT") console.error("Could not load trials:", error);
+  }
+  let restored = 0;
+  for (const data of saved) {
+    try {
+      const channel = await client.channels.fetch(data.channelId);
+      if (!channel?.isTextBased()) continue;
+      const message = await channel.messages.fetch(data.messageId);
+      const state = { ...data, applicants: data.applicants || [], message };
+      activeTrials.set(state.channelId, state);
+      await updateTrialPanel(state);
+      restored += 1;
+    } catch (error) {
+      activeTrials.delete(data.channelId);
+      console.warn(`Could not restore trial ${data.messageId}:`, error.message);
+    }
+  }
+  await saveTrials();
+  console.log(`Trials restored: ${restored}`);
+}
+
+async function loadClubData() {
+  await players.load();
+  await clubStats.load();
+  await eventsStore.load();
+  await historyStore.load();
+  await pollsStore.load();
+  await loadTrainings();
+  await loadTrials();
+  await syncAppearanceFloor();
+  console.log(`Player profiles loaded: ${Object.keys(players.data).length}`);
+  console.log(`Stat records loaded: ${Object.keys(clubStats.data).length}`);
+  console.log(`Events loaded: ${eventsStore.data.length}`);
+  console.log(`Match history loaded: ${historyStore.data.length}`);
+}
+
+async function closeLoosePanels(channelId) {
+  activeTrainings.delete(channelId);
+  activeTrials.delete(channelId);
+  let pollsChanged = false;
+  for (const [id, poll] of Object.entries(pollsStore.data)) {
+    if (poll?.channelId === channelId) {
+      delete pollsStore.data[id];
+      pollsChanged = true;
+    }
+  }
+  await saveTrainings();
+  await saveTrials();
+  if (pollsChanged) await pollsStore.save();
+}
+
+async function dmUser(userId, text) {
+  try {
+    const user = await client.users.fetch(userId);
+    await user.send(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sendSessionLink(guild, userIds, robloxLink, channelId, heading, extraLine) {
+  const channelUrl = `https://discord.com/channels/${guild.id}/${channelId}`;
+  return processInBatches(userIds, 8, async (userId) => {
+    const member = await guild.members.fetch(userId);
+    await member.send(
+      `**${heading}**\n\n` +
+      `**Roblox link:** ${robloxLink}\n` +
+      `**Channel:** <#${channelId}>\n` +
+      `${channelUrl}\n\n` +
+      `${extraLine ? `${extraLine}\n\n` : ""}` +
+      `Invite: ${INVITE_LINK}`,
+    );
+  });
+}
+
+function buildEventEmbed(event) {
+  const counts = eventCounts(event);
+  return new EmbedBuilder()
+    .setColor(event.cancelled ? 0x95a5a6 : 0x263b70)
+    .setTitle(clip(`${event.cancelled ? "Cancelled: " : ""}${event.title}`, 250))
+    .addFields(
+      { name: "When", value: `<t:${Math.floor(event.when / 1000)}:F>`, inline: true },
+      { name: "Type", value: clip(event.type || "Other", 50), inline: true },
+      { name: "Id", value: event.id, inline: true },
+      { name: "Notes", value: clip(event.notes || "No notes") },
+      { name: `Yes (${counts.yes.length})`, value: formatMentions(counts.yes, 12), inline: true },
+      { name: `Maybe (${counts.maybe.length})`, value: formatMentions(counts.maybe, 12), inline: true },
+      { name: `No (${counts.no.length})`, value: formatMentions(counts.no, 12), inline: true },
+    )
+    .setFooter({ text: "Use the buttons or /event rsvp. The time shows in your own timezone." });
+}
+
+function buildEventComponents(event) {
+  if (event.cancelled) return [];
+  return [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`ev:yes:${event.id}`).setLabel("Yes").setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`ev:maybe:${event.id}`).setLabel("Maybe").setStyle(ButtonStyle.Primary),
+      new ButtonBuilder().setCustomId(`ev:no:${event.id}`).setLabel("No").setStyle(ButtonStyle.Secondary),
+    ),
+  ];
+}
+
+function buildPollEmbed(poll) {
+  const counts = poll.options.map(() => 0);
+  for (const index of Object.values(poll.votes || {})) {
+    if (counts[index] !== undefined) counts[index] += 1;
+  }
+  const lines = poll.options.map((option, index) => `**${index + 1}.** ${option} — **${counts[index]}**`);
+  return new EmbedBuilder()
+    .setColor(poll.closed ? 0x95a5a6 : 0x8e44ad)
+    .setTitle(clip(poll.question, 250))
+    .setDescription(clip(lines.join("\n"), 4096))
+    .setFooter({ text: `${Object.keys(poll.votes || {}).length} vote(s) · ${poll.closed ? "Closed" : "Open"}` });
+}
+
+function buildPollComponents(poll) {
+  const buttons = poll.options.map((option, index) => new ButtonBuilder()
+    .setCustomId(`poll:vote:${poll.messageId}:${index}`)
+    .setLabel(cleanLabel(option, 80))
+    .setStyle(ButtonStyle.Primary)
+    .setDisabled(Boolean(poll.closed)));
+  buttons.push(new ButtonBuilder()
+    .setCustomId(`poll:close:${poll.messageId}`)
+    .setLabel(poll.closed ? "Closed" : "Close poll")
+    .setStyle(ButtonStyle.Secondary)
+    .setDisabled(Boolean(poll.closed)));
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 5) {
+    const row = new ActionRowBuilder();
+    for (const button of buttons.slice(i, i + 5)) row.addComponents(button);
+    rows.push(row);
+  }
+  return rows;
+}
+
+async function editEventMessage(event) {
+  if (!event.channelId || !event.messageId) return;
+  const channel = await client.channels.fetch(event.channelId).catch(() => null);
+  const message = await channel?.messages?.fetch(event.messageId).catch(() => null);
+  if (message) {
+    await message.edit({
+      embeds: [buildEventEmbed(event)],
+      components: buildEventComponents(event),
+      allowedMentions: { parse: [] },
+    }).catch(() => {});
+  }
+}
+
+async function handleMusicPick(interaction) {
+  const pending = pendingMusicPicks.get(interaction.user.id);
+  if (!pending || pending.expiresAt <= Date.now()) {
+    pendingMusicPicks.delete(interaction.user.id);
+    await interaction.reply({ content: "That search expired. Use /play again.", ephemeral: true });
+    return;
+  }
+  if (interaction.member?.voice?.channelId !== pending.voiceChannelId) {
+    await interaction.reply({ content: "Rejoin the voice channel and use /play again.", ephemeral: true });
+    return;
+  }
+  const track = pending.tracks[Number(interaction.values?.[0])];
+  if (!track?.url) {
+    await interaction.reply({ content: "That choice is no longer available.", ephemeral: true });
+    return;
+  }
+  pendingMusicPicks.delete(interaction.user.id);
+  await interaction.deferUpdate();
+  try {
+    const voiceChannel = await client.channels.fetch(pending.voiceChannelId);
+    const textChannel = await client.channels.fetch(pending.textChannelId);
+    const mode = await enqueueTrack(interaction.guild, voiceChannel, textChannel, track);
+    const extra = track.duration ? ` (${track.duration})` : "";
+    await interaction.editReply({
+      content: mode === "started" ? `Playing **${track.title}**${extra}.` : `Added **${track.title}**${extra} to the queue.`,
+      components: [],
+    });
+  } catch (error) {
+    console.error("Music pick failed:", error);
+    await interaction.editReply({ content: "Couldn't queue that song. Try /play again.", components: [] }).catch(() => {});
+  }
+}
+
+async function handleTrainingInteraction(interaction, parts) {
+  const action = parts[1];
+  const state = findTraining(parts[2]);
+  if (!state) {
+    await interaction.reply({ content: "This training is no longer active.", ephemeral: true });
+    return;
+  }
+  if (!state.message) state.message = interaction.message;
+  if (action === "end") {
+    if (!isFriendlyHoster(interaction)) {
+      await interaction.reply({ content: "Only a Friendly Hoster can end training.", ephemeral: true });
+      return;
+    }
+    await interaction.deferUpdate();
+    await endTrainingState(state);
+    return;
+  }
+  if (action !== "join" && action !== "leave") {
+    await interaction.reply({ content: "That training button is not available.", ephemeral: true });
+    return;
+  }
+  await interaction.deferUpdate();
+  let notice = "";
+  await runFriendlyLocked(`train:${state.channelId}`, async () => {
+    const userId = interaction.user.id;
+    if (action === "join") {
+      if (state.players.includes(userId)) notice = "You're already signed up.";
+      else if (state.players.length >= 60) notice = "This training is full.";
+      else {
+        state.players.push(userId);
+        await bumpStat(userId, interaction.user.tag, "trainings", 1, `tr:${state.messageId}`);
+        notice = "You're signed up for training.";
+      }
+    } else if (state.players.includes(userId)) {
+      state.players = state.players.filter((id) => id !== userId);
+      notice = "You left the training.";
+    } else notice = "You were not signed up.";
+    await updateTrainingPanel(state);
+  });
+  if (notice) await interaction.followUp({ content: notice, ephemeral: true }).catch(() => {});
+}
+
+async function handleTrialInteraction(interaction, parts) {
+  const kind = parts[0];
+  if (kind === "trialmanage") {
+    if (!isFriendlyHoster(interaction)) {
+      await interaction.reply({ content: "Only a Friendly Hoster can review trials.", ephemeral: true });
+      return;
+    }
+    const state = findTrial(parts[1]);
+    const userId = interaction.values?.[0];
+    if (!state || !userId) {
+      await interaction.reply({ content: "This trial is no longer active.", ephemeral: true });
+      return;
+    }
+    const menu = new StringSelectMenuBuilder()
+      .setCustomId(`trialset:${state.messageId}:${userId}`)
+      .setPlaceholder("Set trial status")
+      .addOptions(
+        { label: "Accepted", value: "accepted" },
+        { label: "Reserve", value: "reserve" },
+        { label: "Not selected", value: "declined" },
+        { label: "Pending", value: "pending" },
+      );
+    await interaction.reply({
+      content: `Status for <@${userId}>`,
+      components: [new ActionRowBuilder().addComponents(menu)],
+      ephemeral: true,
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+
+  if (kind === "trialset") {
+    if (!isFriendlyHoster(interaction)) {
+      await interaction.reply({ content: "Only a Friendly Hoster can review trials.", ephemeral: true });
+      return;
+    }
+    const state = findTrial(parts[1]);
+    const userId = parts[2];
+    const status = interaction.values?.[0];
+    if (!state || !TRIAL_LABELS[status]) {
+      await interaction.reply({ content: "This trial is no longer active.", ephemeral: true });
+      return;
+    }
+    const applicant = state.applicants.find((entry) => entry.userId === userId);
+    if (!applicant) {
+      await interaction.reply({ content: "That player is no longer in the trial.", ephemeral: true });
+      return;
+    }
+    await interaction.deferUpdate();
+    applicant.status = status;
+    if (!state.message) {
+      const channel = await client.channels.fetch(state.channelId).catch(() => null);
+      state.message = await channel?.messages?.fetch(state.messageId).catch(() => null);
+    }
+    await updateTrialPanel(state);
+    const sent = await dmUser(userId, `Your erts United trial status is now **${TRIAL_LABELS[status]}**.`);
+    await sendLog(`Trial update: <@${userId}> is **${TRIAL_LABELS[status]}** in <#${state.channelId}>.`);
+    await interaction.editReply({
+      content: sent
+        ? `Updated <@${userId}> to **${TRIAL_LABELS[status]}**.`
+        : `Updated <@${userId}> to **${TRIAL_LABELS[status]}**, but their DMs are closed.`,
+      components: [],
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+
+  const action = parts[1];
+  const state = findTrial(parts[2]);
+  if (!state) {
+    await interaction.reply({ content: "This trial is no longer active.", ephemeral: true });
+    return;
+  }
+  if (!state.message) state.message = interaction.message;
+  if (action === "end") {
+    if (!isFriendlyHoster(interaction)) {
+      await interaction.reply({ content: "Only a Friendly Hoster can end trials.", ephemeral: true });
+      return;
+    }
+    await interaction.deferUpdate();
+    await endTrialState(state);
+    return;
+  }
+  if (action !== "join" && action !== "leave") {
+    await interaction.reply({ content: "That trial button is not available.", ephemeral: true });
+    return;
+  }
+  await interaction.deferUpdate();
+  let notice = "";
+  await runFriendlyLocked(`trial:${state.channelId}`, async () => {
+    const userId = interaction.user.id;
+    const index = state.applicants.findIndex((entry) => entry.userId === userId);
+    if (action === "join") {
+      if (index >= 0) notice = "You have already applied.";
+      else if (state.applicants.length >= 50) notice = "This trial is full.";
+      else {
+        state.applicants.push({
+          userId,
+          status: "pending",
+          name: interaction.member?.displayName || interaction.user.username,
+          at: Date.now(),
+        });
+        await bumpStat(userId, interaction.user.tag, "trials", 1, `trial:${state.messageId}`);
+        notice = "Application sent. A hoster will set your status.";
+      }
+    } else if (index >= 0) {
+      state.applicants.splice(index, 1);
+      notice = "You withdrew from the trial.";
+    } else notice = "You were not in this trial.";
+    await updateTrialPanel(state);
+  });
+  if (notice) await interaction.followUp({ content: notice, ephemeral: true }).catch(() => {});
+}
+
+async function handlePollInteraction(interaction, parts) {
+  const action = parts[1];
+  const messageId = parts[2];
+  const poll = pollsStore.data[messageId];
+  if (!poll) {
+    await interaction.reply({ content: "This poll is no longer active.", ephemeral: true });
+    return;
+  }
+  if (action === "close") {
+    if (interaction.user.id !== poll.ownerId && !isFriendlyHoster(interaction)) {
+      await interaction.reply({ content: "Only the poll creator or a Friendly Hoster can close this.", ephemeral: true });
+      return;
+    }
+    poll.closed = true;
+    await pollsStore.save();
+    await interaction.update({ embeds: [buildPollEmbed(poll)], components: buildPollComponents(poll) });
+    return;
+  }
+  if (poll.closed) {
+    await interaction.reply({ content: "This poll is closed.", ephemeral: true });
+    return;
+  }
+  const index = Number(parts[3]);
+  if (!Number.isInteger(index) || index < 0 || index >= poll.options.length) {
+    await interaction.reply({ content: "That choice is not available.", ephemeral: true });
+    return;
+  }
+  await interaction.deferUpdate();
+  await runFriendlyLocked(`poll:${messageId}`, async () => {
+    poll.votes ||= {};
+    poll.votes[interaction.user.id] = index;
+    await pollsStore.save();
+    await interaction.message.edit({
+      embeds: [buildPollEmbed(poll)],
+      components: buildPollComponents(poll),
+      allowedMentions: { parse: [] },
+    });
+  });
+}
+
+async function handleEventInteraction(interaction, parts) {
+  const choice = parts[1];
+  const event = eventsStore.data.find((item) => item.id === parts[2]);
+  if (!event) {
+    await interaction.reply({ content: "That event is no longer listed.", ephemeral: true });
+    return;
+  }
+  if (event.cancelled) {
+    await interaction.reply({ content: "That event was cancelled.", ephemeral: true });
+    return;
+  }
+  if (!["yes", "no", "maybe"].includes(choice)) {
+    await interaction.reply({ content: "That RSVP is not available.", ephemeral: true });
+    return;
+  }
+  await interaction.deferUpdate();
+  await runFriendlyLocked(`event:${event.id}`, async () => {
+    event.rsvps ||= {};
+    event.rsvps[interaction.user.id] = choice;
+    await eventsStore.save();
+    await interaction.message.edit({
+      embeds: [buildEventEmbed(event)],
+      components: buildEventComponents(event),
+      allowedMentions: { parse: [] },
+    });
+  });
+}
+
+async function handleClubInteraction(interaction) {
+  const parts = interaction.customId.split(":");
+  const kind = parts[0];
+  if (kind === "musicpick") return handleMusicPick(interaction);
+  if (kind === "train") return handleTrainingInteraction(interaction, parts);
+  if (kind === "trial" || kind === "trialmanage" || kind === "trialset") return handleTrialInteraction(interaction, parts);
+  if (kind === "poll") return handlePollInteraction(interaction, parts);
+  if (kind === "ev") return handleEventInteraction(interaction, parts);
+  if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
+    await interaction.reply({ content: "That control is no longer available.", ephemeral: true }).catch(() => {});
+  }
+}
+
+async function slashEmbeds(interaction, embeds) {
+  if (interaction.deferred || interaction.replied) return interaction.editReply({ embeds });
+  return interaction.reply({ embeds, ephemeral: true });
+}
+
+function statBlock(userId, name) {
+  const stat = clubStats.data[userId] || {};
+  const activity = friendlyActivity[userId] || {};
+  return [
+    `**${name}**`,
+    `Goals: **${stat.goals || 0}**`,
+    `Assists: **${stat.assists || 0}**`,
+    `MOTM: **${stat.motm || 0}**`,
+    `Appearances: **${stat.appearances || 0}**`,
+    `Record: **${stat.wins || 0}W ${stat.draws || 0}D ${stat.losses || 0}L**`,
+    `Friendlies: **${activity.friendlyCount || 0}**`,
+    `Trainings: **${stat.trainings || 0}**`,
+  ].join("\n");
+}
+
+function leaderboardLines(category) {
+  if (category === "friendlies") {
+    return Object.values(friendlyActivity)
+      .filter((record) => record?.userId && (record.friendlyCount || 0) > 0)
+      .sort((a, b) => (b.friendlyCount || 0) - (a.friendlyCount || 0))
+      .slice(0, 10)
+      .map((record, index) => `**${index + 1}.** <@${record.userId}> — **${record.friendlyCount || 0}**`);
+  }
+  return Object.values(clubStats.data)
+    .filter((record) => record?.userId && (record[category] || 0) > 0)
+    .sort((a, b) => (b[category] || 0) - (a[category] || 0))
+    .slice(0, 10)
+    .map((record, index) => `**${index + 1}.** <@${record.userId}> — **${record[category] || 0}**`);
+}
+
+function musicStatusLine(data) {
+  if (!data?.current) return "Nothing is playing.";
+  const state = data.player.state.status === AudioPlayerStatus.Paused ? "Paused" : "Playing";
+  const length = data.current.duration ? ` (${data.current.duration})` : "";
+  return `**${state}:** ${data.current.title}${length}\nVolume: **${data.volume || 80}%** · Loop: **${data.loop ? "on" : "off"}** · In queue: **${data.queue.length}**`;
+}
+
 const SLASH_COMMANDS = [
   new SlashCommandBuilder().setName("friendly").setDescription("Start a 7v7 friendly panel and DM the club"),
   new SlashCommandBuilder().setName("friendly-link").setDescription("DM the lineup the Roblox link and open the results panel").addStringOption((option) => option.setName("link").setDescription("Roblox game link").setRequired(false)),
@@ -1311,11 +2413,101 @@ const SLASH_COMMANDS = [
     .addStringOption((option) => option.setName("message").setDescription("DM text").setRequired(true)),
   new SlashCommandBuilder().setName("dm-all").setDescription("DM every club member").addStringOption((option) => option.setName("message").setDescription("DM text").setRequired(true)),
   new SlashCommandBuilder().setName("join-vc").setDescription("Join the club voice channel"),
-  new SlashCommandBuilder().setName("play").setDescription("Play a song or add it to the queue").addStringOption((option) => option.setName("query").setDescription("Song name or YouTube URL").setRequired(true)),
+  new SlashCommandBuilder().setName("play").setDescription("Search any song name, or paste one YouTube video").addStringOption((option) => option.setName("query").setDescription("Song name, artist, or one YouTube video").setRequired(true)).addBooleanOption((option) => option.setName("choose").setDescription("Show the top matches instead of playing the first")),
   new SlashCommandBuilder().setName("skip").setDescription("Skip the current song"),
   new SlashCommandBuilder().setName("stop").setDescription("Stop music and clear the queue"),
   new SlashCommandBuilder().setName("loop").setDescription("Toggle looping the current song"),
   new SlashCommandBuilder().setName("queue").setDescription("Show the music queue"),
+  new SlashCommandBuilder().setName("help").setDescription("Show erts United commands"),
+  new SlashCommandBuilder().setName("ping").setDescription("Check the bot and active sessions"),
+  new SlashCommandBuilder().setName("card").setDescription("Your player card, stats, and activity"),
+  new SlashCommandBuilder().setName("invite").setDescription("Show the server invite"),
+  new SlashCommandBuilder().setName("rules").setDescription("Show the club rules"),
+  new SlashCommandBuilder().setName("formations").setDescription("List the 7v7 formations"),
+  new SlashCommandBuilder().setName("open").setDescription("Show open spots in this channel"),
+  new SlashCommandBuilder().setName("history").setDescription("Show recent friendly results"),
+  new SlashCommandBuilder().setName("depth").setDescription("Show the position depth chart"),
+  new SlashCommandBuilder()
+    .setName("compare")
+    .setDescription("Compare two players")
+    .addUserOption((option) => option.setName("player1").setDescription("First player").setRequired(true))
+    .addUserOption((option) => option.setName("player2").setDescription("Second player").setRequired(true)),
+  new SlashCommandBuilder()
+    .setName("profile")
+    .setDescription("View or edit a player profile")
+    .addSubcommand((sub) => sub.setName("view").setDescription("View a player card").addUserOption((option) => option.setName("player").setDescription("Player to view")))
+    .addSubcommand((sub) => sub.setName("positions").setDescription("Set 1 to 3 preferred positions").addStringOption((option) => option.setName("list").setDescription("Example: ST, CAM, LW").setRequired(true)))
+    .addSubcommand((sub) => sub.setName("bio").setDescription("Set a short bio").addStringOption((option) => option.setName("text").setDescription("Bio, or - to clear").setRequired(true)))
+    .addSubcommand((sub) => sub.setName("roblox").setDescription("Save your Roblox username").addStringOption((option) => option.setName("username").setDescription("Roblox username, or - to clear").setRequired(true)))
+    .addSubcommand((sub) => sub.setName("jersey").setDescription("Set your shirt number").addIntegerOption((option) => option.setName("number").setDescription("0 clears it. 1 to 99 sets it").setRequired(true).setMinValue(0).setMaxValue(99))),
+  new SlashCommandBuilder()
+    .setName("stats")
+    .setDescription("View or record goals, assists, and MOTM")
+    .addSubcommand((sub) => sub.setName("view").setDescription("View a player's stats").addUserOption((option) => option.setName("player").setDescription("Player to view")))
+    .addSubcommand((sub) => sub.setName("goal").setDescription("Add goals for a player").addUserOption((option) => option.setName("player").setDescription("Player").setRequired(true)).addIntegerOption((option) => option.setName("amount").setDescription("How many").setMinValue(1).setMaxValue(10)))
+    .addSubcommand((sub) => sub.setName("assist").setDescription("Add assists for a player").addUserOption((option) => option.setName("player").setDescription("Player").setRequired(true)).addIntegerOption((option) => option.setName("amount").setDescription("How many").setMinValue(1).setMaxValue(10)))
+    .addSubcommand((sub) => sub.setName("motm").setDescription("Add a man of the match award").addUserOption((option) => option.setName("player").setDescription("Player").setRequired(true)).addIntegerOption((option) => option.setName("amount").setDescription("How many").setMinValue(1).setMaxValue(5)))
+    .addSubcommand((sub) => sub.setName("undo").setDescription("Remove stats added by mistake").addStringOption((option) => option.setName("kind").setDescription("What to remove").setRequired(true).addChoices({ name: "Goals", value: "goals" }, { name: "Assists", value: "assists" }, { name: "MOTM", value: "motm" })).addUserOption((option) => option.setName("player").setDescription("Player").setRequired(true)).addIntegerOption((option) => option.setName("amount").setDescription("How many").setMinValue(1).setMaxValue(10))),
+  new SlashCommandBuilder()
+    .setName("leaderboard")
+    .setDescription("Club rankings")
+    .addStringOption((option) => option.setName("category").setDescription("What to rank").setRequired(true).addChoices(
+      { name: "Goals", value: "goals" },
+      { name: "Assists", value: "assists" },
+      { name: "MOTM", value: "motm" },
+      { name: "Appearances", value: "appearances" },
+      { name: "Wins", value: "wins" },
+      { name: "Friendlies", value: "friendlies" },
+      { name: "Trainings", value: "trainings" },
+    )),
+  new SlashCommandBuilder().setName("training").setDescription("Open a training signup"),
+  new SlashCommandBuilder().setName("training-link").setDescription("DM the Roblox link to training players").addStringOption((option) => option.setName("link").setDescription("Roblox game link").setRequired(false)),
+  new SlashCommandBuilder().setName("training-end").setDescription("End the training in this channel"),
+  new SlashCommandBuilder().setName("trial").setDescription("Open a trial signup"),
+  new SlashCommandBuilder().setName("trial-link").setDescription("DM the Roblox link to trial players").addStringOption((option) => option.setName("link").setDescription("Roblox game link").setRequired(false)),
+  new SlashCommandBuilder().setName("trial-end").setDescription("End the trial in this channel"),
+  new SlashCommandBuilder()
+    .setName("event")
+    .setDescription("Schedule club events and RSVP")
+    .addSubcommand((sub) => sub
+      .setName("add")
+      .setDescription("Add an event. Time is UTC")
+      .addStringOption((option) => option.setName("title").setDescription("Event name").setRequired(true))
+      .addStringOption((option) => option.setName("when").setDescription("UTC time, like 2026-12-20 18:00").setRequired(true))
+      .addStringOption((option) => option.setName("type").setDescription("Event type").addChoices(
+        { name: "Friendly", value: "Friendly" },
+        { name: "Training", value: "Training" },
+        { name: "Trial", value: "Trial" },
+        { name: "Meeting", value: "Meeting" },
+        { name: "Other", value: "Other" },
+      ))
+      .addStringOption((option) => option.setName("notes").setDescription("Optional notes")))
+    .addSubcommand((sub) => sub.setName("list").setDescription("Show upcoming events"))
+    .addSubcommand((sub) => sub
+      .setName("rsvp")
+      .setDescription("RSVP to an event")
+      .addStringOption((option) => option.setName("response").setDescription("Your answer").setRequired(true).addChoices(
+        { name: "Yes", value: "yes" },
+        { name: "No", value: "no" },
+        { name: "Maybe", value: "maybe" },
+      ))
+      .addStringOption((option) => option.setName("id").setDescription("Event id. Leave blank for the next one")))
+    .addSubcommand((sub) => sub.setName("cancel").setDescription("Cancel an event").addStringOption((option) => option.setName("id").setDescription("Event id").setRequired(true))),
+  new SlashCommandBuilder()
+    .setName("poll")
+    .setDescription("Post a club poll")
+    .addStringOption((option) => option.setName("question").setDescription("Poll question").setRequired(true))
+    .addStringOption((option) => option.setName("option1").setDescription("First choice").setRequired(true))
+    .addStringOption((option) => option.setName("option2").setDescription("Second choice").setRequired(true))
+    .addStringOption((option) => option.setName("option3").setDescription("Optional third choice"))
+    .addStringOption((option) => option.setName("option4").setDescription("Optional fourth choice")),
+  new SlashCommandBuilder().setName("pause").setDescription("Pause the music"),
+  new SlashCommandBuilder().setName("resume").setDescription("Resume the music"),
+  new SlashCommandBuilder().setName("np").setDescription("Show the current song"),
+  new SlashCommandBuilder().setName("shuffle").setDescription("Shuffle the music queue"),
+  new SlashCommandBuilder().setName("clear").setDescription("Clear the queue and keep the current song"),
+  new SlashCommandBuilder().setName("volume").setDescription("Set the music volume").addIntegerOption((option) => option.setName("level").setDescription("1 to 100").setRequired(true).setMinValue(1).setMaxValue(100)),
+  new SlashCommandBuilder().setName("remove").setDescription("Remove a song from the queue").addIntegerOption((option) => option.setName("number").setDescription("Queue number from /queue").setRequired(true).setMinValue(1).setMaxValue(100)),
 ];
 
 async function slashReply(interaction, content) {
@@ -1327,6 +2519,12 @@ async function slashReply(interaction, content) {
 async function requireHoster(interaction) {
   if (isFriendlyHoster(interaction)) return true;
   await slashReply(interaction, "You need the Friendly Hoster role.");
+  return false;
+}
+
+async function requireMusicControl(interaction) {
+  if (isFriendlyHoster(interaction) || inBotVoice(interaction)) return true;
+  await slashReply(interaction, "Join the voice channel with the bot first.");
   return false;
 }
 
@@ -1380,6 +2578,7 @@ async function handleSlashCommand(interaction) {
     await interaction.deferReply({ ephemeral: true });
     const state = activeFriendlies.get(interaction.channelId);
     if (state) await endFriendlyState(state, false);
+    await closeLoosePanels(interaction.channelId);
     await purgeChannelMessages(interaction.channelId);
     await slashReply(interaction, "Friendly ended and this channel was cleared.");
     return;
@@ -1459,6 +2658,20 @@ async function handleSlashCommand(interaction) {
       )
       .setTimestamp();
     await channel.send({ embeds: [embed] });
+    const halves = String(score).split(/[-:]/).map((part) => Number(part.trim()));
+    await pushHistory({
+      id: `quick-${Date.now()}`,
+      at: Date.now(),
+      opponent,
+      home: Number.isFinite(halves[0]) ? halves[0] : 0,
+      away: Number.isFinite(halves[1]) ? halves[1] : 0,
+      outcome,
+      formation: "Quick result",
+      scorers: "Not recorded",
+      assists: "Not recorded",
+      motm: "Not recorded",
+      channelId: interaction.channelId,
+    });
     return slashReply(interaction, `Result posted in <#${RESULTS_CHANNEL_ID}>.`);
   }
 
@@ -1537,34 +2750,47 @@ async function handleSlashCommand(interaction) {
 
   if (name === "play") {
     const query = interaction.options.getString("query", true);
+    const choose = interaction.options.getBoolean("choose") === true;
     const voiceChannel = interaction.member?.voice?.channel;
     if (!voiceChannel) return slashReply(interaction, "Join a voice channel first.");
     await interaction.deferReply({ ephemeral: true });
     try {
-      const data = getMusicData(interaction.guild.id);
-      if (!data.connection || data.connection.state.status === VoiceConnectionStatus.Destroyed) {
-        data.connection = await connectToVoice(voiceChannel);
-        data.connection.subscribe(data.player);
-      } else if (data.connection.joinConfig.channelId !== voiceChannel.id) {
-        data.connection = await connectToVoice(voiceChannel);
-        data.connection.subscribe(data.player);
+      const tracks = await searchTracks(query);
+      if (choose && tracks.length > 1) {
+        pendingMusicPicks.set(interaction.user.id, {
+          guildId: interaction.guild.id,
+          voiceChannelId: voiceChannel.id,
+          textChannelId: interaction.channel.id,
+          tracks,
+          expiresAt: Date.now() + 2 * 60 * 1000,
+        });
+        const menu = new StringSelectMenuBuilder()
+          .setCustomId("musicpick:choose")
+          .setPlaceholder("Choose a song")
+          .addOptions(tracks.map((track, index) => {
+            const option = { label: cleanLabel(track.title, 95), value: String(index) };
+            if (track.duration) option.description = cleanLabel(track.duration, 90);
+            return option;
+          }));
+        return interaction.editReply({
+          content: `Matches for **${query.slice(0, 80)}**. Pick one. A link is not required.`,
+          components: [new ActionRowBuilder().addComponents(menu)],
+        });
       }
-      data.textChannel = interaction.channel;
-      const track = await getTrackFromQuery(query);
-      const wasPlaying = Boolean(data.current);
-      data.queue.push(track);
-      if (!wasPlaying) {
-        await playNextTrack(interaction.guild.id);
-        return slashReply(interaction, `Queued **${track.title}**.`);
-      }
-      return slashReply(interaction, `Added **${track.title}** to the queue.`);
+      const mode = await enqueueTrack(interaction.guild, voiceChannel, interaction.channel, tracks[0]);
+      const extra = tracks[0].duration ? ` (${tracks[0].duration})` : "";
+      return slashReply(interaction, mode === "started"
+        ? `Playing **${tracks[0].title}**${extra}.`
+        : `Added **${tracks[0].title}**${extra} to the queue.`);
     } catch (error) {
       console.error("Play command failed:", error);
-      return slashReply(interaction, "Couldn't play that track. The source may be rate-limiting requests.");
+      const known = /playlist|song name|YouTube|No match|Type a song/i.test(error?.message || "");
+      return slashReply(interaction, known ? error.message : "Couldn't play that track. Try a different song name.");
     }
   }
 
   if (name === "skip") {
+    if (!(await requireMusicControl(interaction))) return;
     const data = musicQueues.get(interaction.guild.id);
     if (!data?.current) return slashReply(interaction, "Nothing is playing.");
     data.skipCurrent = true;
@@ -1573,10 +2799,12 @@ async function handleSlashCommand(interaction) {
   }
 
   if (name === "stop") {
+    if (!(await requireMusicControl(interaction))) return;
     const data = musicQueues.get(interaction.guild.id);
     if (!data) return slashReply(interaction, "Nothing is playing.");
     data.queue = [];
     data.current = null;
+    data.resource = null;
     data.loop = false;
     data.skipCurrent = true;
     data.player.stop();
@@ -1584,6 +2812,7 @@ async function handleSlashCommand(interaction) {
   }
 
   if (name === "loop") {
+    if (!(await requireMusicControl(interaction))) return;
     const data = getMusicData(interaction.guild.id);
     data.loop = !data.loop;
     return slashReply(interaction, data.loop ? "Loop is on." : "Loop is off.");
@@ -1592,9 +2821,396 @@ async function handleSlashCommand(interaction) {
   if (name === "queue") {
     const data = musicQueues.get(interaction.guild.id);
     if (!data || (!data.current && !data.queue.length)) return slashReply(interaction, "Queue is empty.");
-    let output = data.current ? `Now playing: **${data.current.title}**\n\n` : "";
+    let output = data.current ? `${musicStatusLine(data)}\n\n` : "";
     output += data.queue.length ? data.queue.map((track, index) => `**${index + 1}.** ${track.title}`).join("\n") : "No songs waiting.";
     return slashReply(interaction, output);
+  }
+
+  if (name === "help") {
+    return slashEmbeds(interaction, helpEmbeds());
+  }
+
+  if (name === "ping") {
+    return slashReply(interaction, `Pong. Gateway ping: **${Math.round(client.ws.ping)}ms**.\nFriendlies: **${activeFriendlies.size}** · Trainings: **${activeTrainings.size}** · Trials: **${activeTrials.size}**`);
+  }
+
+  if (name === "card") {
+    return slashEmbeds(interaction, [buildPlayerEmbed(interaction.member?.displayName || interaction.user.username, interaction.user.id, interaction.member?.joinedTimestamp)]);
+  }
+
+  if (name === "invite") return slashReply(interaction, `erts United invite:\n${INVITE_LINK}`);
+  if (name === "rules") return slashReply(interaction, rulesText());
+
+  if (name === "formations") {
+    const lines = Object.entries(FORMATIONS).map(([formation, positions]) => `**${formation}** — ${positions.map((key) => POSITION_LABELS[key] || key).join(", ")}`);
+    return slashReply(interaction, lines.join("\n"));
+  }
+
+  if (name === "open") {
+    const state = activeFriendlies.get(interaction.channelId);
+    const training = activeTrainings.get(interaction.channelId);
+    const trial = activeTrials.get(interaction.channelId);
+    const lines = [];
+    if (!state) lines.push("No active friendly in this channel.");
+    else {
+      const open = getFormationPositions(state).filter((position) => !state.lineup[position.key]).map((position) => position.label);
+      lines.push(open.length ? `Open spots: **${open.join(", ")}**` : "The friendly lineup is full.");
+    }
+    if (training) lines.push(`Training signups: **${training.players.length}**`);
+    if (trial) lines.push(`Trial applicants: **${trial.applicants.length}**`);
+    return slashReply(interaction, lines.join("\n"));
+  }
+
+  if (name === "history") {
+    const lines = historyStore.data.slice(0, 8).map((item) => {
+      const scorers = item.scorers && item.scorers !== "Not recorded" ? `\n  Scorers: ${item.scorers}` : "";
+      return `• ${formatRelative(item.at)} · **${item.outcome}** · erts United ${item.home}-${item.away} ${item.opponent}${scorers}`;
+    });
+    return slashReply(interaction, lines.length ? lines.join("\n") : "No results have been published yet.");
+  }
+
+  if (name === "depth") {
+    const buckets = {};
+    for (const profile of Object.values(players.data)) {
+      for (const position of profile.preferredPositions || []) {
+        (buckets[position] ||= []).push(profile.userId);
+      }
+    }
+    const fields = PROFILE_POSITIONS.filter((position) => buckets[position]?.length).map((position) => ({
+      name: position,
+      value: formatMentions(buckets[position], 8),
+      inline: true,
+    }));
+    if (!fields.length) return slashReply(interaction, "Nobody has set positions yet. Use /profile positions.");
+    const embed = new EmbedBuilder().setColor(0x263b70).setTitle("Position depth").addFields(fields).setFooter({ text: "Players can set up to 3 positions with /profile positions." });
+    return slashEmbeds(interaction, [embed]);
+  }
+
+  if (name === "compare") {
+    const first = interaction.options.getUser("player1", true);
+    const second = interaction.options.getUser("player2", true);
+    const embed = new EmbedBuilder()
+      .setColor(0x263b70)
+      .setTitle("Player comparison")
+      .addFields(
+        { name: first.username, value: clip(statBlock(first.id, first.username)), inline: true },
+        { name: second.username, value: clip(statBlock(second.id, second.username)), inline: true },
+      );
+    return slashEmbeds(interaction, [embed]);
+  }
+
+  if (name === "profile") {
+    const sub = interaction.options.getSubcommand();
+    if (sub === "view") {
+      const player = interaction.options.getUser("player");
+      const target = player || interaction.user;
+      const member = player ? await interaction.guild.members.fetch(player.id).catch(() => null) : interaction.member;
+      return slashEmbeds(interaction, [buildPlayerEmbed(member?.displayName || target.username, target.id, member?.joinedTimestamp)]);
+    }
+    const profile = ensurePlayer(interaction.user);
+    if (sub === "positions") {
+      const parsed = parsePositions(interaction.options.getString("list", true));
+      if (parsed.error) return slashReply(interaction, parsed.error);
+      profile.preferredPositions = parsed.positions;
+      await players.save();
+      return slashReply(interaction, `Positions saved: **${parsed.positions.join(", ")}**.`);
+    }
+    if (sub === "bio") {
+      const text = interaction.options.getString("text", true).trim();
+      profile.bio = text === "-" ? "" : text.slice(0, 200);
+      await players.save();
+      return slashReply(interaction, profile.bio ? "Bio saved." : "Bio cleared.");
+    }
+    if (sub === "roblox") {
+      const value = interaction.options.getString("username", true).trim();
+      if (value === "-") {
+        profile.robloxUsername = "";
+        await players.save();
+        return slashReply(interaction, "Roblox username cleared.");
+      }
+      if (!/^[A-Za-z0-9_]{3,20}$/.test(value)) return slashReply(interaction, "Use a Roblox username (3-20 letters, numbers, or underscores), or - to clear it.");
+      await interaction.deferReply({ ephemeral: true });
+      let robloxUser;
+      try {
+        robloxUser = await verifyRobloxUsername(value);
+      } catch (error) {
+        console.error("Roblox verification failed:", error);
+        return slashReply(interaction, "Couldn't reach Roblox right now. Try again in a moment.");
+      }
+      if (!robloxUser) return slashReply(interaction, "Couldn't find that Roblox username. Check the spelling.");
+      profile.robloxUsername = robloxUser.name;
+      await players.save();
+      return slashReply(interaction, `Saved Roblox username **${robloxUser.name}**.`);
+    }
+    if (sub === "jersey") {
+      const number = interaction.options.getInteger("number", true);
+      profile.jersey = number === 0 ? null : number;
+      await players.save();
+      return slashReply(interaction, profile.jersey ? `Jersey set to **${profile.jersey}**.` : "Jersey cleared.");
+    }
+  }
+
+  if (name === "stats") {
+    const sub = interaction.options.getSubcommand();
+    if (sub === "view") {
+      const player = interaction.options.getUser("player");
+      const target = player || interaction.user;
+      const member = player ? await interaction.guild.members.fetch(player.id).catch(() => null) : interaction.member;
+      return slashEmbeds(interaction, [buildPlayerEmbed(member?.displayName || target.username, target.id, member?.joinedTimestamp)]);
+    }
+    if (!(await requireHoster(interaction))) return;
+    const player = interaction.options.getUser("player", true);
+    if (player.bot) return slashReply(interaction, "That user is a bot.");
+    const amount = interaction.options.getInteger("amount") || 1;
+    if (sub === "undo") {
+      const kind = interaction.options.getString("kind", true);
+      const total = await addStat(player.id, player.tag, kind, -amount);
+      return slashReply(interaction, `Removed **${amount}** from ${player.tag}. They now have **${total}**. The match text was left as-is.`);
+    }
+    const field = sub === "goal" ? "goals" : sub === "assist" ? "assists" : "motm";
+    const total = await addStat(player.id, player.tag, field, amount);
+    const state = activeFriendlies.get(interaction.channelId);
+    if (state) {
+      const displayName = await fetchDisplayName(interaction.guild, player.id);
+      await noteFriendlyStat(state, sub, displayName, amount);
+    }
+    return slashReply(interaction, `Recorded **${amount}** ${sub} for **${player.tag}**. Total: **${total}**.`);
+  }
+
+  if (name === "leaderboard") {
+    const category = interaction.options.getString("category", true);
+    const lines = leaderboardLines(category);
+    const title = category.charAt(0).toUpperCase() + category.slice(1);
+    return slashReply(interaction, lines.length ? `**${title}**\n${lines.join("\n")}\n\nStats begin when this version of the bot goes online. Appearances include older friendly counts.` : `No ${category} have been recorded yet.`);
+  }
+
+  if (name === "training") {
+    if (!(await requireHoster(interaction))) return;
+    if (!interaction.channel?.isTextBased()) return slashReply(interaction, "Use this in a text channel.");
+    if (activeTrainings.has(interaction.channel.id)) return slashReply(interaction, "There is already a training in this channel. Use /training-end first.");
+    await interaction.deferReply({ ephemeral: true });
+    await sendTrainingMessage(interaction.channel, interaction.user.id);
+    await sendLog(`Training started by ${interaction.user.tag} in <#${interaction.channel.id}>`);
+    return slashReply(interaction, "Training signup is up.");
+  }
+
+  if (name === "training-link") {
+    if (!(await requireHoster(interaction))) return;
+    const state = activeTrainings.get(interaction.channelId);
+    if (!state) return slashReply(interaction, "There is no active training in this channel.");
+    const robloxLink = interaction.options.getString("link") || DEFAULT_ROBLOX_LINK;
+    if (!robloxLink || !isValidRobloxLink(robloxLink)) return slashReply(interaction, "Send a valid Roblox link with /training-link, or set FRIENDLY_GAME_LINK.");
+    if (!state.players.length) return slashReply(interaction, "Nobody has joined this training yet.");
+    await interaction.deferReply({ ephemeral: true });
+    state.linkSent = true;
+    state.robloxLink = robloxLink;
+    const results = await sendSessionLink(interaction.guild, state.players, robloxLink, state.channelId, "erts United training is ready.");
+    const sent = results.filter((item) => item.status === "fulfilled").length;
+    await updateTrainingPanel(state);
+    return slashReply(interaction, `Roblox link sent to **${sent}** player(s). Failed: **${state.players.length - sent}**.`);
+  }
+
+  if (name === "training-end") {
+    if (!(await requireHoster(interaction))) return;
+    const state = activeTrainings.get(interaction.channelId);
+    if (!state) return slashReply(interaction, "There is no active training in this channel.");
+    await endTrainingState(state);
+    return slashReply(interaction, "Training ended.");
+  }
+
+  if (name === "trial") {
+    if (!(await requireHoster(interaction))) return;
+    if (!interaction.channel?.isTextBased()) return slashReply(interaction, "Use this in a text channel.");
+    if (activeTrials.has(interaction.channel.id)) return slashReply(interaction, "There is already a trial in this channel. Use /trial-end first.");
+    await interaction.deferReply({ ephemeral: true });
+    await sendTrialMessage(interaction.channel, interaction.user.id);
+    await sendLog(`Trial started by ${interaction.user.tag} in <#${interaction.channel.id}>`);
+    return slashReply(interaction, "Trial signup is up.");
+  }
+
+  if (name === "trial-link") {
+    if (!(await requireHoster(interaction))) return;
+    const state = activeTrials.get(interaction.channelId);
+    if (!state) return slashReply(interaction, "There is no active trial in this channel.");
+    const robloxLink = interaction.options.getString("link") || DEFAULT_ROBLOX_LINK;
+    if (!robloxLink || !isValidRobloxLink(robloxLink)) return slashReply(interaction, "Send a valid Roblox link with /trial-link, or set FRIENDLY_GAME_LINK.");
+    const targets = state.applicants.filter((applicant) => applicant.status !== "declined").map((applicant) => applicant.userId);
+    if (!targets.length) return slashReply(interaction, "Nobody is available to DM. Declined players are skipped.");
+    await interaction.deferReply({ ephemeral: true });
+    state.linkSent = true;
+    state.robloxLink = robloxLink;
+    const results = await sendSessionLink(interaction.guild, targets, robloxLink, state.channelId, "erts United trial is ready.");
+    const sent = results.filter((item) => item.status === "fulfilled").length;
+    await updateTrialPanel(state);
+    return slashReply(interaction, `Roblox link sent to **${sent}** player(s). Failed: **${targets.length - sent}**.`);
+  }
+
+  if (name === "trial-end") {
+    if (!(await requireHoster(interaction))) return;
+    const state = activeTrials.get(interaction.channelId);
+    if (!state) return slashReply(interaction, "There is no active trial in this channel.");
+    await endTrialState(state);
+    return slashReply(interaction, "Trial ended.");
+  }
+
+  if (name === "event") {
+    const sub = interaction.options.getSubcommand();
+    if (sub === "add") {
+      if (!(await requireHoster(interaction))) return;
+      const title = interaction.options.getString("title", true).trim().slice(0, 100);
+      const when = parseEventTime(interaction.options.getString("when", true));
+      if (!when) return slashReply(interaction, "Use UTC time like `2026-12-20 18:00`, or a Unix timestamp. Discord will show that time in each person's timezone.");
+      if (!interaction.channel?.isTextBased()) return slashReply(interaction, "Use this in a text channel.");
+      await interaction.deferReply({ ephemeral: true });
+      const event = {
+        id: Date.now().toString(36),
+        title,
+        type: interaction.options.getString("type") || "Other",
+        when,
+        notes: (interaction.options.getString("notes") || "").trim().slice(0, 500),
+        hostId: interaction.user.id,
+        channelId: interaction.channelId,
+        guildId: interaction.guildId,
+        messageId: null,
+        rsvps: {},
+        cancelled: false,
+        createdAt: Date.now(),
+      };
+      const message = await interaction.channel.send({
+        embeds: [buildEventEmbed(event)],
+        components: buildEventComponents(event),
+        allowedMentions: { parse: [] },
+      });
+      event.messageId = message.id;
+      eventsStore.data.push(event);
+      while (eventsStore.data.length > 50) eventsStore.data.shift();
+      await eventsStore.save();
+      return slashReply(interaction, `Event **${title}** added. Id: \`${event.id}\`.`);
+    }
+    if (sub === "list") {
+      const lines = upcomingEvents().slice(0, 10).map((event) => {
+        const counts = eventCounts(event);
+        return `**${event.id}** · ${event.type} · **${event.title}** · <t:${Math.floor(event.when / 1000)}:F> · Yes **${counts.yes.length}**`;
+      });
+      return slashReply(interaction, lines.length ? lines.join("\n") : "No upcoming events. A Friendly Hoster can add one with /event add.");
+    }
+    if (sub === "rsvp") {
+      const response = interaction.options.getString("response", true);
+      const requestedId = interaction.options.getString("id");
+      const event = requestedId
+        ? eventsStore.data.find((item) => item.id === requestedId && !item.cancelled)
+        : upcomingEvents()[0];
+      if (!event) return slashReply(interaction, requestedId ? "That event was not found." : "There is no upcoming event.");
+      event.rsvps ||= {};
+      event.rsvps[interaction.user.id] = response;
+      await eventsStore.save();
+      await editEventMessage(event);
+      return slashReply(interaction, `RSVP saved as **${response}** for **${event.title}**.`);
+    }
+    if (sub === "cancel") {
+      if (!(await requireHoster(interaction))) return;
+      const event = eventsStore.data.find((item) => item.id === interaction.options.getString("id", true));
+      if (!event) return slashReply(interaction, "That event was not found.");
+      event.cancelled = true;
+      await eventsStore.save();
+      await editEventMessage(event);
+      return slashReply(interaction, `Cancelled **${event.title}**.`);
+    }
+  }
+
+  if (name === "poll") {
+    if (!(await requireHoster(interaction))) return;
+    const question = interaction.options.getString("question", true).trim().slice(0, 250);
+    const options = ["option1", "option2", "option3", "option4"]
+      .map((optionName) => interaction.options.getString(optionName))
+      .filter((value) => value && value.trim())
+      .map((value) => value.trim().slice(0, 80));
+    if (options.length < 2) return slashReply(interaction, "A poll needs at least two choices.");
+    if (!interaction.channel?.isTextBased()) return slashReply(interaction, "Use this in a text channel.");
+    await interaction.deferReply({ ephemeral: true });
+    const poll = {
+      messageId: null,
+      channelId: interaction.channelId,
+      guildId: interaction.guildId,
+      ownerId: interaction.user.id,
+      question,
+      options,
+      votes: {},
+      closed: false,
+    };
+    const message = await interaction.channel.send({ embeds: [buildPollEmbed(poll)], components: [], allowedMentions: { parse: [] } });
+    poll.messageId = message.id;
+    pollsStore.data[message.id] = poll;
+    const ids = Object.keys(pollsStore.data);
+    if (ids.length > 100) {
+      for (const id of ids) if (pollsStore.data[id]?.closed) delete pollsStore.data[id];
+    }
+    await message.edit({ embeds: [buildPollEmbed(poll)], components: buildPollComponents(poll), allowedMentions: { parse: [] } });
+    await pollsStore.save();
+    return slashReply(interaction, "Poll posted.");
+  }
+
+  if (name === "pause") {
+    if (!(await requireMusicControl(interaction))) return;
+    const data = musicQueues.get(interaction.guild.id);
+    if (!data?.current) return slashReply(interaction, "Nothing is playing.");
+    if (data.player.state.status === AudioPlayerStatus.Paused) return slashReply(interaction, "Already paused.");
+    data.player.pause();
+    return slashReply(interaction, "Paused.");
+  }
+
+  if (name === "resume") {
+    if (!(await requireMusicControl(interaction))) return;
+    const data = musicQueues.get(interaction.guild.id);
+    if (data?.player.state.status !== AudioPlayerStatus.Paused) return slashReply(interaction, "Nothing is paused.");
+    data.player.unpause();
+    return slashReply(interaction, "Resumed.");
+  }
+
+  if (name === "np") {
+    const data = musicQueues.get(interaction.guild.id);
+    return slashReply(interaction, data ? musicStatusLine(data) : "Nothing is playing.");
+  }
+
+  if (name === "shuffle") {
+    if (!(await requireMusicControl(interaction))) return;
+    const data = musicQueues.get(interaction.guild.id);
+    if (!data || data.queue.length < 2) return slashReply(interaction, "Add at least two songs before shuffling.");
+    for (let i = data.queue.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [data.queue[i], data.queue[j]] = [data.queue[j], data.queue[i]];
+    }
+    return slashReply(interaction, "Queue shuffled.");
+  }
+
+  if (name === "clear") {
+    if (!(await requireMusicControl(interaction))) return;
+    const data = musicQueues.get(interaction.guild.id);
+    if (!data?.queue.length) return slashReply(interaction, "The queue is already empty.");
+    data.queue = [];
+    return slashReply(interaction, "Queue cleared. The current song is still playing.");
+  }
+
+  if (name === "volume") {
+    if (!(await requireMusicControl(interaction))) return;
+    const level = interaction.options.getInteger("level", true);
+    const data = getMusicData(interaction.guild.id);
+    data.volume = level;
+    const live = Boolean(data.resource?.volume);
+    data.resource?.volume?.setVolume(level / 100);
+    return slashReply(interaction, live || !data.current
+      ? `Volume set to **${level}%**.`
+      : `Volume saved at **${level}%**. This track can't be changed live, so it applies on the next song.`);
+  }
+
+  if (name === "remove") {
+    if (!(await requireMusicControl(interaction))) return;
+    const data = musicQueues.get(interaction.guild.id);
+    const number = interaction.options.getInteger("number", true);
+    if (!data?.queue.length) return slashReply(interaction, "The queue is empty.");
+    if (number < 1 || number > data.queue.length) return slashReply(interaction, `Pick a number from 1 to ${data.queue.length}.`);
+    const [removed] = data.queue.splice(number - 1, 1);
+    return slashReply(interaction, `Removed **${removed.title}**.`);
   }
 }
 
@@ -1641,6 +3257,11 @@ client.once("ready", async () => {
 
   await loadFriendlyActivity();
   await loadFriendlySessions();
+  try {
+    await loadClubData();
+  } catch (error) {
+    console.error("Club data load failed:", error);
+  }
 
   try {
     await registerSlashCommands();
@@ -1666,7 +3287,7 @@ client.once("ready", async () => {
 
   setTimeout(() => checkFriendlyInactivity().catch(console.error), 30_000).unref();
   setInterval(() => checkFriendlyInactivity().catch(console.error), DAY_MS).unref();
-  console.log("erts United Bot ready. Slash commands are registered.");
+  console.log("erts United Bot v5 ready. Slash commands are registered.");
 });
 
 client.on("guildCreate", (guild) => {
@@ -1674,7 +3295,13 @@ client.on("guildCreate", (guild) => {
   registerSlashCommands().catch((error) => console.error("Slash command registration failed:", error));
 });
 
-setInterval(() => cleanupPendingRobloxRequests(), 60_000).unref();
+setInterval(() => {
+  cleanupPendingRobloxRequests();
+  const now = Date.now();
+  for (const [userId, pending] of pendingMusicPicks) {
+    if (pending.expiresAt <= now) pendingMusicPicks.delete(userId);
+  }
+}, 60_000).unref();
 
 client.on("error", (error) => console.error("Discord client error:", error));
 process.on("unhandledRejection", (error) => console.error("Unhandled rejection:", error));
